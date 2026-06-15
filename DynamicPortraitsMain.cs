@@ -1,0 +1,1097 @@
+using UnityEngine;
+using UnityEngine.Networking;
+using System;
+using System.Linq; 
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using DaggerfallWorkshop.Game;
+using DaggerfallWorkshop.Game.Entity; 
+using DaggerfallWorkshop.Game.UserInterface;
+using DaggerfallWorkshop.Game.UserInterfaceWindows;
+using DaggerfallWorkshop.Utility.AssetInjection;
+using DaggerfallWorkshop.Game.Utility.ModSupport;
+using DaggerfallConnect.Arena2; 
+
+namespace DynamicPortraits
+{
+    public class DynamicPortraitsMain : MonoBehaviour
+    {
+        public static DynamicPortraitsMain Instance { get; private set; }
+        static Mod mod;
+
+        // --- CONFIGURATION ---
+        const int AngryThreshold = -10;        
+        const int HappyThreshold = 40;   
+        
+        // NEW NAMING SCHEME
+        const string Tag_Ang = "_Ang";
+        const string Tag_Hap = "_Hap";
+        const string Tag_Low = "_Low";
+        const string Tag_Ovl = "_Ovl";
+        const string Tag_Win = "_Win";
+        const string Tag_Los = "_Los";
+		const string Tag_Grt = "_Grt";
+
+        // Generic Defaults
+        const string GenericWin = "Ovl_Win";
+        const string GenericLos = "Ovl_Los";
+
+        const float FeedbackDuration = 1.5f; 
+        
+        // DYNAMIC ANGLE CONFIGURATION
+        const float DistFar = 2.0f;
+        const float DistNear = 0.1f;
+        const float AngleFar = -0.60f; 
+        const float AngleNear = -0.75f;
+        // ---------------------
+
+        const int MaxFramesPerPortrait = 100;
+        const float FrameTime = 0.20f;
+        const string OverlayTag = "DynamicPortraitOverlay"; 
+        const string CustomTexTag = "DynamicPortrait_Custom"; 
+
+        static readonly string[] PortraitCifCandidates =
+        {
+            "CHLD00I0.RCI",
+            "FACES.CIF",
+            "TFAC00I0.RCI",
+        };
+
+        // --- STATE ---
+        AudioSource audioSource;
+        PortraitAnimation activeAnimation;
+        DaggerfallTalkWindow currentTalkWindow;
+        DaggerfallTalkWindow.FacePortraitArchive currentArchive;
+        int currentRecordId;
+        
+        // Override State
+        float overrideTimer = 0f;
+		float currentVisualDuration = 0f;
+        
+        // Enum to track what kind of reaction is currently playing (for interrupt logic)
+        enum ReactionType { None, Win, Los };
+        ReactionType currentReactionState = ReactionType.None;
+
+        List<Texture2D> overridePortraitFrames = null; 
+        List<Texture2D> overrideOverlayFrames = null; 
+        int overrideFrameIndex = 0;
+        float overrideFrameTimer = 0f;
+
+        Panel activeOverlayPanel = null;
+
+        // Mode State
+        public static bool isLowerMode = false; 
+
+        bool hasPendingRequest;
+        Coroutine activeLoadCoroutine; 
+
+        class PortraitAnimation
+        {
+            public Panel panel;
+            public List<Texture2D> loopFrames;
+            public int currentFrame;
+            public float timer;
+
+            public void Tick(float dt)
+            {
+                if (panel == null || loopFrames == null || loopFrames.Count == 0) return;
+                
+                if (loopFrames.Count == 1) 
+                {
+                    if (panel.BackgroundTexture != loopFrames[0])
+                        panel.BackgroundTexture = loopFrames[0];
+                    return; 
+                }
+
+                timer += dt;
+                if (timer < FrameTime) return;
+                timer -= FrameTime;
+                currentFrame = (currentFrame + 1) % loopFrames.Count;
+                if (loopFrames[currentFrame] != null)
+                    panel.BackgroundTexture = loopFrames[currentFrame];
+            }
+        }
+
+		[Invoke(StateManager.StateTypes.Start, 0)]
+        public static void Init(InitParams initParams)
+        {
+            mod = initParams.Mod;
+            var go = new GameObject("DynamicPortraits");
+            DontDestroyOnLoad(go);
+            Instance = go.AddComponent<DynamicPortraitsMain>();
+            
+            Instance.audioSource = go.AddComponent<AudioSource>();
+            Instance.audioSource.playOnAwake = false;
+            Instance.audioSource.loop = false;
+
+            // Use the manual loader instead of HarmonyLib directly
+            HarmonyLoader.ApplyPatches();
+
+            mod.IsReady = true;
+            Debug.Log("[DynamicPortraits] Initialized (Standalone Mode).");
+        }
+
+void Update()
+        {
+            float dt = Time.unscaledDeltaTime;
+
+            if (overrideTimer > 0)
+            {
+                overrideTimer -= dt;
+
+                overrideFrameTimer += dt;
+                if (overrideFrameTimer >= FrameTime)
+                {
+                    overrideFrameTimer -= FrameTime;
+                    overrideFrameIndex++; 
+                }
+
+                // --- FIX STARTS HERE ---
+                // We must check if the timer is STILL > 0 after the subtraction above.
+                // If it hit 0 this frame, we skip this block to avoid the 1-frame flicker.
+                if (overrideTimer > 0)
+                {
+                    // Update Overlay Panel
+                    if (activeOverlayPanel != null && overrideOverlayFrames != null && overrideOverlayFrames.Count > 0)
+                    {
+                        int ovlIdx = overrideFrameIndex % overrideOverlayFrames.Count;
+                        activeOverlayPanel.BackgroundTexture = overrideOverlayFrames[ovlIdx];
+                    }
+
+				// Update Main Portrait Panel
+                    if (overridePortraitFrames != null && overridePortraitFrames.Count > 0 && activeAnimation != null && activeAnimation.panel != null)
+                    {
+                        int repIdx = overrideFrameIndex % overridePortraitFrames.Count;
+
+                        // ANTI-FLICKER: If less than 1 frame of time remains, force display to the LAST frame.
+                        // This prevents the animation from wrapping back to Frame 0 (Start) for a split second
+                        // right before the timer cuts it off.
+                        if (overrideTimer < FrameTime)
+                        {
+                            repIdx = overridePortraitFrames.Count - 1;
+                        }
+
+                        activeAnimation.panel.BackgroundTexture = overridePortraitFrames[repIdx];
+                    }
+                    else if (activeAnimation != null)
+                    {
+                        // FALLBACK: Keep Idle Animation running if we have audio but no visual override
+                        activeAnimation.Tick(dt);
+                    }
+                }
+                // --- FIX ENDS HERE ---
+
+                if (overrideTimer <= 0)
+                {
+                    // CHECK: Did we actually have override graphics?
+                    bool hadVisualOverride = (overridePortraitFrames != null && overridePortraitFrames.Count > 0);
+
+                    overrideTimer = 0;
+                    CleanupTextures(true); 
+                    overridePortraitFrames = null;
+                    overrideOverlayFrames = null;
+                    currentReactionState = ReactionType.None; 
+                    if (audioSource.isPlaying) audioSource.Stop();
+                    
+                    if (hadVisualOverride)
+                    {
+                        RefreshVisuals(); 
+                    }
+                }
+            }
+            else
+            {
+                if (activeAnimation != null) 
+                    activeAnimation.Tick(dt);
+            }
+
+            if (hasPendingRequest && activeAnimation == null && activeLoadCoroutine == null) 
+                InitializeWindowContent();
+
+            if (currentTalkWindow != null)
+            {
+                var ui = DaggerfallUI.UIManager;
+                if (ui == null || ui.TopWindow != currentTalkWindow)
+                {
+                    CleanupWindow(currentTalkWindow);
+
+                    if (audioSource.isPlaying) audioSource.Stop();
+
+                    currentTalkWindow = null;
+                    activeAnimation = null;
+                    activeOverlayPanel = null;
+                    hasPendingRequest = false;
+                    overridePortraitFrames = null;
+                    overrideOverlayFrames = null;
+                    currentReactionState = ReactionType.None;
+                    isLowerMode = false;
+                }
+            }
+        }
+        void CleanupWindow(DaggerfallTalkWindow window)
+        {
+            if (activeLoadCoroutine != null)
+            {
+                StopCoroutine(activeLoadCoroutine);
+                activeLoadCoroutine = null;
+            }
+
+            if (window == null || window.NativePanel == null) return;
+
+            void RecursiveDestroy(Panel p)
+            {
+                List<BaseScreenComponent> toRemove = new List<BaseScreenComponent>();
+                foreach (BaseScreenComponent child in p.Components)
+                {
+                    if (child.Tag != null && child.Tag.Equals(OverlayTag))
+                        toRemove.Add(child);
+                    else if (child is Panel childPanel)
+                        RecursiveDestroy(childPanel);
+                }
+                foreach (BaseScreenComponent bad in toRemove) p.Components.Remove(bad);
+            }
+
+            try { RecursiveDestroy(window.NativePanel); }
+            catch (Exception e) { Debug.LogError($"[DynamicPortraits] Cleanup Error: {e.Message}"); }
+
+            CleanupTextures(false);
+        }
+
+        void CleanupTextures(bool reactionsOnly)
+        {
+            if (overrideOverlayFrames != null)
+            {
+                foreach (var tex in overrideOverlayFrames)
+                    if (tex != null && tex.name == CustomTexTag) Destroy(tex);
+                overrideOverlayFrames.Clear();
+            }
+
+            if (overridePortraitFrames != null)
+            {
+                foreach (var tex in overridePortraitFrames)
+                    if (tex != null && tex.name == CustomTexTag) Destroy(tex);
+                overridePortraitFrames.Clear();
+            }
+
+            if (activeOverlayPanel != null && activeOverlayPanel.BackgroundTexture != null)
+            {
+                if (activeOverlayPanel.BackgroundTexture.name == CustomTexTag)
+                    Destroy(activeOverlayPanel.BackgroundTexture);
+            }
+
+            if (reactionsOnly) return;
+
+            if (activeAnimation != null && activeAnimation.loopFrames != null)
+            {
+                foreach (var tex in activeAnimation.loopFrames)
+                    if (tex != null && tex.name == CustomTexTag) Destroy(tex);
+                activeAnimation.loopFrames.Clear();
+            }
+        }
+
+        public void OnPortraitSet(DaggerfallTalkWindow talkWindow, DaggerfallTalkWindow.FacePortraitArchive archive, int recordId)
+        {
+            CleanupWindow(talkWindow);
+            CheckLowerModeConditions();
+            
+            activeAnimation = null;
+            overridePortraitFrames = null;
+            overrideOverlayFrames = null;
+            activeOverlayPanel = null; 
+            overrideTimer = 0f;
+            currentReactionState = ReactionType.None;
+            currentTalkWindow = talkWindow;
+            currentArchive = archive;
+            currentRecordId = recordId;
+            hasPendingRequest = true;
+        }
+
+        void CheckLowerModeConditions()
+        {
+            isLowerMode = false; 
+            if (GameManager.Instance.MainCamera == null) return;
+
+            float npcDist = GetDistanceToNearestNPC(DistFar); 
+            if (npcDist < 0) npcDist = 1.5f;
+
+            float t = Mathf.InverseLerp(DistNear, DistFar, npcDist); 
+            float requiredAngle = Mathf.Lerp(AngleNear, AngleFar, t);
+
+            Vector3 forward = GameManager.Instance.MainCamera.transform.forward;
+            if (forward.y < requiredAngle) isLowerMode = true;
+        }
+
+        float GetDistanceToNearestNPC(float maxRange)
+        {
+            if (GameManager.Instance.PlayerObject == null) return -1f;
+            
+            Vector3 playerPos = GameManager.Instance.PlayerObject.transform.position;
+            Collider[] hits = Physics.OverlapSphere(playerPos, maxRange);
+            float closestDist = -1f;
+
+            foreach (Collider hit in hits)
+            {
+                if (hit.gameObject == GameManager.Instance.PlayerObject) continue;
+                bool isNPC = (hit.GetComponent<DaggerfallEntityBehaviour>() != null);
+                if (!isNPC) isNPC = (hit.GetComponentInParent<DaggerfallEntityBehaviour>() != null);
+                
+                if (isNPC)
+                {
+                    float d = Vector3.Distance(playerPos, hit.transform.position);
+                    if (closestDist < 0 || d < closestDist) closestDist = d;
+                }
+            }
+            return closestDist;
+        }
+
+        public void OnReactionRoll(int result)
+        {
+            if (currentTalkWindow == null) return;
+
+            // 1. Determine States
+            string currentMood = GetReputationMoodTag(); 
+            string modeTag = isLowerMode ? Tag_Low : ""; 
+            
+            string resultTag = "";
+            bool triggered = false;
+
+            if (result == 0) // Fail
+            {
+                resultTag = Tag_Los;
+                triggered = true;
+            }
+            else if (result == 2) // Success (Win)
+            {
+                resultTag = Tag_Win;
+                triggered = true;
+            }
+
+            if (triggered)
+            {
+                // --- INTERRUPTION LOGIC ---
+                ReactionType newReactionType = (resultTag == Tag_Win) ? ReactionType.Win : ReactionType.Los;
+                
+                bool isAudioPlaying = audioSource.isPlaying;
+                bool isVisualActive = overrideTimer > 0;
+
+                // 1. GREETING PROTECTION:
+                // If audio is playing but we aren't in a reaction state (None), it's a greeting. 
+                // User requirement: "not when it's either the greeting sound"
+                if (isAudioPlaying && currentReactionState == ReactionType.None) 
+                    return;
+
+                // 2. SAME TYPE PROTECTION:
+                // If we are currently playing the same reaction type (Visual or Audio), ignore to prevent "wonky" restart.
+                // User requirement: "not when it's ... a sound that is the same" AND "do the same for PNGs"
+                if (currentReactionState == newReactionType && isVisualActive)
+                    return;
+
+                // If we pass these checks, we are either starting fresh OR interrupting a DIFFERENT reaction type (e.g. Win -> Los).
+                currentReactionState = newReactionType;
+
+                string cif = DetermineCif(currentRecordId);
+                string targetMood = GetTargetMood(currentMood, result);
+
+                CleanupTextures(true); 
+                overridePortraitFrames = new List<Texture2D>();
+                overrideOverlayFrames = new List<Texture2D>();
+
+                // --- PORTRAIT LOGIC ---
+                // 1. Try Specific Reaction
+                overridePortraitFrames = ScanForFrames(ConstructName(cif, currentRecordId, modeTag, currentMood, "", resultTag));
+
+                // 2. Fallback to Target State
+                if (overridePortraitFrames.Count == 0)
+                {
+                    overridePortraitFrames = ScanForFrames(ConstructName(cif, currentRecordId, modeTag, targetMood, "", ""));
+                }
+
+                // --- INSERT THIS: CALCULATE VISUAL DURATION ---
+                if (overridePortraitFrames != null)
+                    currentVisualDuration = overridePortraitFrames.Count * FrameTime;
+                else
+                    currentVisualDuration = 0f;
+                // ----------------------------------------------
+
+                // --- OVERLAY LOGIC ---
+                // [Keep your existing Overlay Logic here...]
+                overrideOverlayFrames = ScanForFrames(ConstructName(cif, currentRecordId, modeTag, currentMood, Tag_Ovl, resultTag));
+                if (overrideOverlayFrames.Count == 0)
+                {
+                    string genericName = (resultTag == Tag_Win) ? GenericWin : GenericLos;
+                    overrideOverlayFrames = ScanForFrames(genericName);
+                }
+
+// --- AUDIO LOGIC ---
+                bool audioPlayed = false;
+
+                // 1. Specific Reaction (Low Angle) - e.g. "_Low_Hap_Win"
+                if (isLowerMode)
+                {
+                    string specificLow = ConstructName(cif, currentRecordId, Tag_Low, currentMood, "", resultTag);
+                    audioPlayed = AttemptPlayAudio(specificLow, true);
+                }
+
+                // 2. Specific Reaction (Standard Angle) - e.g. "_Hap_Win"
+                if (!audioPlayed)
+                {
+                    string specificUpper = ConstructName(cif, currentRecordId, "", currentMood, "", resultTag);
+                    audioPlayed = AttemptPlayAudio(specificUpper, true);
+                }
+
+                // 3. Fallback: Target Mood Sound (Low Angle) - e.g. "_Low_Hap"
+                // If no specific "Win" sound exists, play the standard "Happy" sound.
+                if (!audioPlayed && isLowerMode)
+                {
+                    string targetLow = ConstructName(cif, currentRecordId, Tag_Low, targetMood, "", "");
+                    audioPlayed = AttemptPlayAudio(targetLow, true);
+                }
+
+                // 4. Fallback: Target Mood Sound (Standard Angle) - e.g. "_Hap"
+                if (!audioPlayed)
+                {
+                    string targetUpper = ConstructName(cif, currentRecordId, "", targetMood, "", "");
+                    audioPlayed = AttemptPlayAudio(targetUpper, true);
+                }
+
+                // 5. Generic Fallback - e.g. "Ovl_Win"
+                if (!audioPlayed)
+                {
+                    string genericSound = (resultTag == Tag_Win) ? GenericWin : GenericLos;
+                    AttemptPlayAudio(genericSound, true);
+                }
+
+                // --- TIMERS (UPDATE THIS BLOCK) ---
+                overrideFrameIndex = 0;
+                overrideFrameTimer = 0f;
+                
+                float currentAudioLen = 0f;
+                if (audioSource.isPlaying && audioSource.clip != null)
+                    currentAudioLen = audioSource.clip.length - audioSource.time;
+
+                // FIX: Timer is now the MAXIMUM of: Default(1.5s), Audio Remaining, or Visual Duration.
+                overrideTimer = Mathf.Max(FeedbackDuration, currentAudioLen, currentVisualDuration);
+
+                RefreshVisuals();
+            }
+        }
+
+        string GetTargetMood(string current, int result)
+        {
+            if (result == 2) // Win
+            {
+                if (current == Tag_Ang) return ""; 
+                return Tag_Hap; 
+            }
+            if (result == 0) // Los
+            {
+                if (current == Tag_Hap) return ""; 
+                return Tag_Ang; 
+            }
+            return current;
+        }
+        
+        string ConstructName(string cif, int id, string mode, string mood, string ovl, string result)
+        {
+            return $"{cif}_{id}{mode}{mood}{ovl}{result}";
+        }
+
+void InitializeWindowContent()
+        {
+            // Check if the UI is fully built. If not, return and try again next frame.
+            if (currentTalkWindow.NativePanel == null || FindPortraitPanel(currentTalkWindow.NativePanel) == null) 
+                return;
+
+            RefreshVisuals();
+            
+            string usedCif = DetermineCif(currentRecordId);
+            string mood = GetReputationMoodTag();
+            
+            // 1. Audio Priority List
+            // We search for Greeting-specific sounds first, then fall back to Standard sounds.
+            var candidates = new List<string>();
+
+            // --- A. GREETING SOUNDS (Highest Priority) ---
+            if (isLowerMode)
+            {
+                // 1. Low + Mood + Grt (e.g. "_Low_Hap_Grt")
+                candidates.Add(ConstructName(usedCif, currentRecordId, Tag_Low, mood, "", Tag_Grt));
+                // 2. Low + Grt (e.g. "_Low_Grt")
+                candidates.Add(ConstructName(usedCif, currentRecordId, Tag_Low, "", "", Tag_Grt));
+            }
+            // 3. Mood + Grt (e.g. "_Hap_Grt")
+            candidates.Add(ConstructName(usedCif, currentRecordId, "", mood, "", Tag_Grt));
+            // 4. Base + Grt (e.g. "_Grt")
+            candidates.Add(ConstructName(usedCif, currentRecordId, "", "", "", Tag_Grt));
+
+            // --- B. STANDARD SOUNDS (Fallback) ---
+            if (isLowerMode)
+            {
+                candidates.Add(ConstructName(usedCif, currentRecordId, Tag_Low, mood, "", ""));
+                candidates.Add(ConstructName(usedCif, currentRecordId, Tag_Low, "", "", ""));
+            }
+            candidates.Add(ConstructName(usedCif, currentRecordId, "", mood, "", ""));
+            candidates.Add(ConstructName(usedCif, currentRecordId, "", "", "", ""));
+
+            string playedName = null;
+
+            // 2. Play Audio
+            foreach (string candidate in candidates)
+            {
+                if (AttemptPlayAudio(candidate, true))
+                {
+                    playedName = candidate;
+                    break;
+                }
+            }
+
+            // 3. Greeting Animation Logic
+            List<Texture2D> greetingFrames = new List<Texture2D>();
+            string finalVisualName = "";
+
+            // A. Try the "Ideal" specific visual first (Runs even if NO audio found)
+            string idealVisualName = ConstructName(usedCif, currentRecordId, isLowerMode ? Tag_Low : "", mood, "", Tag_Grt);
+            greetingFrames = ScanForFrames(idealVisualName);
+            
+            if (greetingFrames.Count > 0)
+            {
+                finalVisualName = idealVisualName;
+            }
+            // B. If Ideal not found AND we have audio, try fallback to audio name
+            else if (!string.IsNullOrEmpty(playedName))
+            {
+                bool contextMismatch = false;
+                if (isLowerMode && !playedName.Contains(Tag_Low)) contextMismatch = true;
+                if (!string.IsNullOrEmpty(mood) && !playedName.Contains(mood)) contextMismatch = true;
+
+                if (!contextMismatch)
+                {
+                    // FIX: If the audio already has _Grt (e.g. "_Hap_Grt.wav"), 
+                    // we must NOT append it again, or we'd look for "_Hap_Grt_Grt".
+                    if (playedName.EndsWith(Tag_Grt))
+                        finalVisualName = playedName;
+                    else
+                        finalVisualName = playedName + Tag_Grt;
+
+                    greetingFrames = ScanForFrames(finalVisualName);
+                }
+            }
+
+            // 4. Apply Visuals if found
+            if (greetingFrames.Count > 0)
+            {
+                CleanupTextures(true);
+                overridePortraitFrames = greetingFrames;
+                
+                // Look for matching overlay (e.g. _Low_Hap_Ovl_Grt)
+                string baseName = finalVisualName.Substring(0, finalVisualName.LastIndexOf(Tag_Grt));
+                string overlayName = baseName + Tag_Ovl + Tag_Grt;
+                overrideOverlayFrames = ScanForFrames(overlayName);
+
+                // --- TIMER LOGIC ---
+                // Calculate visual duration (Frames * 0.2s)
+                float visualDuration = overridePortraitFrames.Count * FrameTime;
+                currentVisualDuration = visualDuration;
+
+                if (audioSource.isPlaying && audioSource.clip != null)
+                {
+                    // If audio is playing, use the longer of the two.
+                    overrideTimer = Mathf.Max(audioSource.clip.length, visualDuration);
+                }
+                else
+                {
+                    // If NO audio, play for visual length.
+                    overrideTimer = Mathf.Max(FeedbackDuration, visualDuration);
+                }
+
+                overrideFrameIndex = 0;
+                overrideFrameTimer = 0f;
+                
+                RefreshVisuals();
+            }
+
+            hasPendingRequest = false;
+        }
+
+        void RefreshVisuals()
+        {
+            if (currentTalkWindow == null) return;
+            Panel rootPanel = currentTalkWindow.NativePanel;
+            if (rootPanel == null) return;
+            Panel portraitPanel = FindPortraitPanel(rootPanel);
+            if (portraitPanel == null) return;
+
+            string moodTag = GetReputationMoodTag();
+            
+            if (activeLoadCoroutine != null) StopCoroutine(activeLoadCoroutine);
+            
+            activeLoadCoroutine = StartCoroutine(LoadPortraitRoutine(portraitPanel, currentRecordId, moodTag));
+
+            ManageOverlayPanel(portraitPanel);
+        }
+
+        void ManageOverlayPanel(Panel portraitPanel)
+        {
+            if (activeOverlayPanel != null && activeOverlayPanel.Parent != null)
+            {
+                if (activeOverlayPanel.Parent is Panel parentPanel)
+                    parentPanel.Components.Remove(activeOverlayPanel);
+            }
+            activeOverlayPanel = null;
+
+            if (overrideTimer > 0 && overrideOverlayFrames != null && overrideOverlayFrames.Count > 0)
+            {
+                activeOverlayPanel = new Panel();
+                activeOverlayPanel.Tag = OverlayTag;
+                activeOverlayPanel.Position = Vector2.zero;
+                activeOverlayPanel.Size = portraitPanel.Size;
+                activeOverlayPanel.BackgroundTexture = overrideOverlayFrames[0];
+                activeOverlayPanel.BackgroundTextureLayout = BackgroundLayout.StretchToFill;
+                portraitPanel.Components.Add(activeOverlayPanel);
+            }
+        }
+
+        IEnumerator LoadPortraitRoutine(Panel targetPanel, int recordId, string moodTag)
+        {
+            string usedCif = null;
+            string usedSuffix = ""; 
+            Texture2D frameZero = null;
+
+var strategies = new List<string>();
+            if (isLowerMode)
+            {
+                // 1. Try Low variations first
+                strategies.Add(Tag_Low + moodTag); 
+                strategies.Add(Tag_Low);
+                
+                // 2. Fallback: If Low doesn't exist, try Standard (Upper) variations
+                // This ensures the animation still plays (using the Upper sprites) 
+                // even if the specific "_Low" files are missing.
+                strategies.Add(moodTag);
+                strategies.Add("");     
+            }
+            else
+            {
+                strategies.Add(moodTag);           
+                strategies.Add("");                
+            }
+
+            foreach (var suffix in strategies)
+            {
+                foreach (string cif in PortraitCifCandidates)
+                {
+                    frameZero = TryLoadSingleFrame(cif, recordId, suffix, 0);
+                    if (frameZero != null)
+                    {
+                        usedCif = cif;
+                        usedSuffix = suffix;
+                        break;
+                    }
+                }
+                if (frameZero != null) break;
+            }
+
+            if (frameZero == null) yield break; 
+
+            targetPanel.BackgroundTexture = frameZero;
+            var newLoop = new List<Texture2D>();
+            newLoop.Add(frameZero);
+
+            activeAnimation = new PortraitAnimation 
+            { 
+                panel = targetPanel, 
+                loopFrames = newLoop, 
+                currentFrame = 0, 
+                timer = 0f 
+            };
+
+            yield return null; 
+
+            for (int f = 1; f < MaxFramesPerPortrait; f++)
+            {
+                Texture2D tex = TryLoadSingleFrame(usedCif, recordId, usedSuffix, f);
+                if (tex == null) break; 
+                if (activeAnimation != null && activeAnimation.loopFrames != null) activeAnimation.loopFrames.Add(tex);
+                yield return null; 
+            }
+
+            LoadLoopConfig(usedCif, recordId, usedSuffix, activeAnimation.loopFrames);
+            activeLoadCoroutine = null;
+        }
+
+        Texture2D TryLoadSingleFrame(string cifName, int record, string suffix, int frame)
+        {
+            bool isCustom = !string.IsNullOrEmpty(suffix);
+            string textureName = $"{cifName}_{record}{suffix}-{frame}";
+            Texture2D tex = null;
+
+            if (isCustom)
+            {
+                // PRIORITY FIX: Check Disk (Loose File) First
+                string path = Path.Combine(Application.streamingAssetsPath, "Textures", "CifRci", textureName + ".png");
+                if (File.Exists(path)) return LoadTexture(path); 
+
+                // Check Mod System Second
+                if (ModManager.Instance != null && ModManager.Instance.TryGetAsset<Texture2D>(textureName, false, out Texture2D loadedTex))
+                    return loadedTex;
+            }
+
+            if (!isCustom)
+            {
+                if (TextureReplacement.TryImportCifRci(cifName, record, frame, true, out tex))
+                {
+                    tex.filterMode = FilterMode.Point;
+                    return tex;
+                }
+            }
+            return null;
+        }
+
+        bool AttemptPlayAudio(string fileNameNoExt, bool isReaction)
+        {
+            // PRIORITY FIX: Check Disk (Loose File) First
+            string path = Path.Combine(Application.streamingAssetsPath, "Sound", "PortraitSounds", fileNameNoExt + ".wav");
+            if (File.Exists(path))
+            {
+                StartCoroutine(LoadAndPlayAudioDisk(path, isReaction));
+                return true;
+            }
+
+            // Check Mod System Second
+            if (ModManager.Instance != null)
+            {
+                if (ModManager.Instance.TryGetAsset<AudioClip>(fileNameNoExt, false, out AudioClip packedClip))
+                {
+                    PlayClip(packedClip, isReaction);
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        void PlayClip(AudioClip clip, bool isReaction)
+        {
+             if (clip != null && audioSource != null)
+            {
+                audioSource.Stop(); // Ensure any existing audio stops (Interrupt)
+                audioSource.clip = clip;
+                audioSource.loop = false; 
+                audioSource.Play();
+
+                if (isReaction)
+                    overrideTimer = Mathf.Max(clip.length, currentVisualDuration);
+            }
+        }
+
+        IEnumerator LoadAndPlayAudioDisk(string path, bool isReaction)
+        {
+            string url = "file://" + path.Replace("\\", "/");
+            using (UnityWebRequest www = UnityWebRequestMultimedia.GetAudioClip(url, AudioType.WAV))
+            {
+                yield return www.SendWebRequest();
+                if (www.isNetworkError || www.isHttpError) yield break;
+                
+                AudioClip clip = DownloadHandlerAudioClip.GetContent(www);
+                PlayClip(clip, isReaction);
+            }
+        }
+
+        List<Texture2D> ScanForFrames(string name)
+        {
+            var frames = new List<Texture2D>();
+            int frameIndex = 0;
+            
+            while (true)
+            {
+                string texName = $"{name}-{frameIndex}";
+                Texture2D tex = null;
+                
+                // PRIORITY FIX: Check Disk (Loose File) First
+                string path = Path.Combine(Application.streamingAssetsPath, "Textures", "CifRci", texName + ".png");
+                if (File.Exists(path)) 
+                {
+                    tex = LoadTexture(path);
+                }
+                // Check Mod System Second
+                else if (ModManager.Instance != null && ModManager.Instance.TryGetAsset<Texture2D>(texName, false, out Texture2D modTex))
+                {
+                    tex = modTex;
+                }
+
+                if (tex != null) { frames.Add(tex); frameIndex++; }
+                else break;
+            }
+            
+            if (frames.Count == 0)
+            {
+                 string texName = name;
+                 string path = Path.Combine(Application.streamingAssetsPath, "Textures", "CifRci", name + ".png");
+                 // PRIORITY FIX: Check Disk First
+                 if (File.Exists(path)) 
+                 {
+                    frames.Add(LoadTexture(path));
+                 }
+                 else if (ModManager.Instance != null && ModManager.Instance.TryGetAsset<Texture2D>(texName, false, out Texture2D modTex))
+                 {
+                     frames.Add(modTex);
+                 }
+            }
+            return frames;
+        }
+
+        Texture2D LoadTexture(string path)
+        {
+            byte[] fileData = File.ReadAllBytes(path);
+            Texture2D tex = new Texture2D(2, 2);
+            tex.LoadImage(fileData); 
+            tex.filterMode = FilterMode.Point;
+            tex.name = CustomTexTag; 
+            return tex;
+        }
+
+        string GetReputationMoodTag()
+        {
+            int effectiveReaction = 0;
+            
+            if (TalkManager.Instance != null)
+            {
+                try 
+                {
+                    FieldInfo field = typeof(TalkManager).GetField("reactionToPlayer", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                    if (field != null) effectiveReaction = (int)field.GetValue(TalkManager.Instance);
+                }
+                catch {}
+            }
+
+            // FORCE SCAN: Always check Global Faction standing for Static NPCs, 
+			// ensuring Guild/Temple reputation takes priority over local modifiers.
+			if (TalkManager.Instance != null && TalkManager.Instance.StaticNPC != null)
+            {
+                StaticNPC npc = TalkManager.Instance.StaticNPC;
+                int currentFactionID = npc.Data.factionID;
+
+                while (currentFactionID != 0)
+                {
+                    FactionFile.FactionData currentData = GetFactionDataSafely(currentFactionID);
+                    if (currentData.id == 0) break; 
+
+                    if (currentData.rep <= AngryThreshold)
+                    {
+                        effectiveReaction = currentData.rep;
+                        break; 
+                    }
+                    if (currentData.rep >= HappyThreshold)
+                    {
+                        effectiveReaction = currentData.rep;
+                        break; 
+                    }
+
+                    currentFactionID = currentData.parent;
+                }
+            }
+
+            if (effectiveReaction <= AngryThreshold) return Tag_Ang;
+            if (effectiveReaction >= HappyThreshold) return Tag_Hap;
+            return ""; 
+        }
+
+        FactionFile.FactionData GetFactionDataSafely(int id)
+        {
+             FactionFile.FactionData data = new FactionFile.FactionData();
+             if (GameManager.Instance.PlayerEntity != null)
+                 GameManager.Instance.PlayerEntity.FactionData.GetFactionData(id, out data);
+             return data;
+        }
+
+        string DetermineCif(int recordId)
+        {
+            foreach (string cif in PortraitCifCandidates)
+            {
+                if (TextureReplacement.TryImportCifRci(cif, recordId, 0, true, out Texture2D tex)) return cif;
+            }
+            return null;
+        }
+
+        void LoadLoopConfig(string usedCif, int recordId, string moodSuffix, List<Texture2D> allFrames)
+        {
+            if (string.IsNullOrEmpty(usedCif) || allFrames == null) return;
+            string configName = usedCif + "_" + recordId + moodSuffix + "-0.json"; 
+            string configPath = Path.Combine(Application.streamingAssetsPath, "Textures/CifRci", configName);
+            if (File.Exists(configPath))
+            {
+                try {
+                    string json = File.ReadAllText(configPath);
+                    var parsed = JsonUtility.FromJson<FrameLoopConfig>(json);
+                    if (parsed != null && parsed.loopFrames != null && parsed.loopFrames.Length > 0) {
+                        var newLoop = new List<Texture2D>();
+                        foreach (int index in parsed.loopFrames)
+                            if (index >= 0 && index < allFrames.Count) newLoop.Add(allFrames[index]);
+                        if (activeAnimation != null) activeAnimation.loopFrames = newLoop;
+                    }
+                } catch { }
+            }
+        }
+
+        Panel FindPortraitPanel(Panel root)
+        {
+            Panel best = null;
+            float bestScore = 0f;
+            float rootW = root.Size.x;
+            float rootH = root.Size.y;
+            void Scan(Panel p) {
+                if (p.Tag != null && p.Tag.Equals(OverlayTag)) return;
+                if (p.BackgroundTexture != null && p != root) {
+                    float w = p.Size.x, h = p.Size.y, area = w * h;
+                    if (w >= 40f && w <= 120f && h >= 60f && h <= 140f) {
+                        float aspect = w / Mathf.Max(h, 1f);
+                        if (aspect > 0.6f && aspect < 1.6f) {
+                            float sizeScore = 1f / (1f + Mathf.Abs(area - 64f * 80f) / (64f * 80f));
+                            Rect rect = p.Rectangle;
+                            float posScore = (rect.xMin > rootW * 0.35f && rect.xMin < rootW * 0.8f && rect.yMin > rootH * 0.2f && rect.yMin < rootH * 0.8f) ? 1f : 0f;
+                            int childCount = 0;
+                            foreach (BaseScreenComponent _ in p.Components) childCount++;
+                            float childScore = 1f / (1f + childCount);
+                            float score = sizeScore + posScore + 0.5f * childScore;
+                            if (score > bestScore) { bestScore = score; best = p; }
+                        }
+                    }
+                }
+                foreach (BaseScreenComponent child in p.Components) if (child is Panel cp) Scan(cp);
+            }
+            Scan(root);
+            return best;
+        }
+
+        [Serializable] class FrameLoopConfig { public int[] loopFrames; }
+    }
+
+// --------------------------------------------------------------------
+    // Manual Harmony Loader & Patches
+    // --------------------------------------------------------------------
+    public static class HarmonyLoader
+    {
+        private const string HarmonyAssemblyPath = "Mods/0Harmony.dll";
+        private const string HarmonyPatchId = "com.meinkrank.dynamicportraits";
+
+        private static object harmonyInstance;
+        private static Type harmonyType;
+
+        public static void ApplyPatches()
+        {
+            try
+            {
+                // 1. Load the Harmony DLL from disk
+                string fullPath = Path.Combine(Application.streamingAssetsPath, HarmonyAssemblyPath);
+                if (!File.Exists(fullPath))
+                {
+                    Debug.LogError($"[DynamicPortraits] Could not find Harmony DLL at {fullPath}");
+                    return;
+                }
+
+                Assembly harmonyAssembly = Assembly.LoadFrom(fullPath);
+                harmonyType = harmonyAssembly.GetType("HarmonyLib.Harmony");
+
+                if (harmonyType == null) { Debug.LogError("[DynamicPortraits] HarmonyLib.Harmony type not found."); return; }
+
+                // 2. Create Harmony Instance
+                ConstructorInfo ctor = harmonyType.GetConstructor(new[] { typeof(string) });
+                harmonyInstance = ctor.Invoke(new object[] { HarmonyPatchId });
+
+                // 3. Find the Patch Method via Reflection
+                var patchMethods = harmonyType.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                MethodInfo patchMethod = null;
+                bool hasFiveParams = false;
+
+                foreach (var method in patchMethods)
+                {
+                    if (method.Name != "Patch") continue;
+                    var parameters = method.GetParameters();
+                    // We look for Patch(MethodBase original, HarmonyMethod prefix, HarmonyMethod postfix, ...)
+                    if ((parameters.Length == 4 || parameters.Length == 5) &&
+                        parameters[0].ParameterType == typeof(MethodBase) &&
+                        parameters[1].ParameterType.Name == "HarmonyMethod")
+                    {
+                        patchMethod = method;
+                        hasFiveParams = parameters.Length == 5;
+                        break;
+                    }
+                }
+
+                if (patchMethod == null) { Debug.LogError("[DynamicPortraits] Patch method not found."); return; }
+
+                // --- APPLY PATCH 1: Standard Portrait ---
+                PatchTarget(patchMethod, harmonyAssembly, hasFiveParams,
+                    typeof(DaggerfallTalkWindow).GetMethod("SetNPCPortrait", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public),
+                    typeof(PortraitPatches).GetMethod("SetNPCPortrait_Postfix", BindingFlags.Static | BindingFlags.Public));
+
+                // --- APPLY PATCH 2: Reaction Rolls ---
+                PatchTarget(patchMethod, harmonyAssembly, hasFiveParams,
+                    typeof(TalkManager).GetMethod("GetReactionToPlayer_0_1_2", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public),
+                    typeof(PortraitPatches).GetMethod("ReactionRoll_Postfix", BindingFlags.Static | BindingFlags.Public));
+
+                // --- APPLY PATCH 3: Advanced Dialogue (Soft Dependency) ---
+                // We search for ADTalkWindow safely so the mod doesn't crash if AD is missing
+                Type adType = Type.GetType("DaggerfallWorkshop.Game.UserInterface.ADTalkWindow");
+                if (adType == null)
+                {
+                    // Fallback: Check all loaded assemblies in case it's in a different assembly
+                    foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                    {
+                        adType = asm.GetType("DaggerfallWorkshop.Game.UserInterface.ADTalkWindow");
+                        if (adType != null) break;
+                    }
+                }
+
+                if (adType != null)
+                {
+                    PatchTarget(patchMethod, harmonyAssembly, hasFiveParams,
+                        adType.GetMethod("SetNPCPortrait", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public),
+                        typeof(PortraitPatches).GetMethod("SetNPCPortrait_Postfix", BindingFlags.Static | BindingFlags.Public));
+                    Debug.Log("[DynamicPortraits] Advanced Dialogue compatibility applied.");
+                }
+
+                Debug.Log("[DynamicPortraits] Harmony patches applied manually.");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"[DynamicPortraits] Error applying patches: {ex}");
+            }
+        }
+
+        static void PatchTarget(MethodInfo patchMethod, Assembly harmonyAss, bool fiveParams, MethodInfo original, MethodInfo postfix)
+        {
+            if (original == null || postfix == null) return;
+
+            // Create new HarmonyMethod(postfix)
+            Type harmonyMethodType = harmonyAss.GetType("HarmonyLib.HarmonyMethod");
+            ConstructorInfo harmonyMethodCtor = harmonyMethodType.GetConstructor(new[] { typeof(MethodInfo) });
+            object postfixObj = harmonyMethodCtor.Invoke(new object[] { postfix });
+
+            // Invoke harmony.Patch(...)
+            object[] args = fiveParams 
+                ? new object[] { original, null, postfixObj, null, null } 
+                : new object[] { original, null, postfixObj, null };
+            
+            patchMethod.Invoke(harmonyInstance, args);
+        }
+    }
+
+    // This class holds the actual logic, decoupled from Harmony attributes
+    public static class PortraitPatches
+    {
+        public static void SetNPCPortrait_Postfix(DaggerfallTalkWindow __instance, DaggerfallTalkWindow.FacePortraitArchive facePortraitArchive, int recordId)
+        {
+            if (DynamicPortraitsMain.Instance != null)
+                DynamicPortraitsMain.Instance.OnPortraitSet(__instance, facePortraitArchive, recordId);
+        }
+
+        public static void ReactionRoll_Postfix(int __result)
+        {
+            if (DynamicPortraitsMain.Instance != null)
+                DynamicPortraitsMain.Instance.OnReactionRoll(__result);
+        }
+    }
+}

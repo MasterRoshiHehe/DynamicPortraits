@@ -1,0 +1,13 @@
+{
+    "ModTitle": "Dynamic Portraits",
+    "ModVersion": "1.1.1",
+    "ModAuthor": "MasterRoshiHehe",
+    "ContactInfo": "https://discord.gg/5qRDf9YyT7",
+    "DFUnity_Version": "1.1.1",
+    "ModDescription": "Adds more funcionality to portrais",
+    "GUID": "2185f0a8-a079-4b7f-8460-8cc01d84cb59",
+    "Files": [
+        "Assets/Game/Mods/DynamicPortraits/DynamicPortraitsMain.cs",
+        "Assets/Game/Mods/DynamicPortraits/DynamicPortraits.dfmod.json"
+    ]
+}
