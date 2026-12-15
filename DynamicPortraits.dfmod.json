@@ -7,7 +7,7 @@
     "ModDescription": "Adds more funcionality to portrais",
     "GUID": "2185f0a8-a079-4b7f-8460-8cc01d84cb59",
     "Files": [
-        "Assets/Game/Mods/DynamicPortraits/DynamicPortraitsMain.cs",
+        "Assets/Game/Mods/DynamicPortraits/DynamicPortraits.dll.bytes",
         "Assets/Game/Mods/DynamicPortraits/DynamicPortraits.dfmod.json"
     ]
 }
