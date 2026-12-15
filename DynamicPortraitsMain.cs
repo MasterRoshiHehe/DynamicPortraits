@@ -138,6 +138,8 @@ namespace DynamicPortraits
 void Update()
         {
             float dt = Time.unscaledDeltaTime;
+            if (DaggerfallUI.Instance == null || !(DaggerfallUI.UIManager.TopWindow is DaggerfallTalkWindow))
+                lastFrameWithoutTalk = Time.frameCount;
 
             if (overrideTimer > 0)
             {
@@ -361,8 +363,14 @@ void Update()
         class ClickRecord { public int Archive = -1, Record = -1, ReplaceArchive = -1, ReplaceRecord = -1, Portrait = -1; public bool HasLower; public float X, Y, Size; }
         static List<ClickRecord> clickRecords;
 
+        int lastFrameWithoutTalk;
+
         void UpdateClick(int portraitId)
         {
+            // The click belongs to the activation. If the portrait is set again later in the same conversation
+            // (the mouse is somewhere on the UI by then), keep the result from the start of the conversation.
+            if (DaggerfallUI.Instance != null && DaggerfallUI.UIManager.TopWindow is DaggerfallTalkWindow && Time.frameCount > lastFrameWithoutTalk + 2)
+                return;
             HasClick = false;
             ClickLower = null;
             HasLowerSquare = false;
