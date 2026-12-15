@@ -138,6 +138,8 @@ namespace DynamicPortraits
 void Update()
         {
             float dt = Time.unscaledDeltaTime;
+            if (!HarmonyLoader.Patched && Time.realtimeSinceStartup >= HarmonyLoader.NextTry)
+                HarmonyLoader.ApplyPatches();
             if (DaggerfallUI.Instance == null || !(DaggerfallUI.UIManager.TopWindow is DaggerfallTalkWindow))
                 lastFrameWithoutTalk = Time.frameCount;
 
@@ -1216,22 +1218,39 @@ var strategies = new List<string>();
         private static object harmonyInstance;
         private static Type harmonyType;
 
+        public static bool Patched;
+        public static float NextTry;
+        static bool missingLogged;
+
         public static void ApplyPatches()
         {
             try
             {
-                // 1. Load the Harmony DLL from disk
-                string fullPath = Path.Combine(Application.streamingAssetsPath, HarmonyAssemblyPath);
-                if (!File.Exists(fullPath))
+                if (Patched) return;
+                NextTry = Time.realtimeSinceStartup + 3f;
+                // 1. Harmony: use the one another mod already loaded (e.g. a Harmony provider mod), else the DLL on disk.
+                Assembly harmonyAssembly = null;
+                foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
                 {
-                    Debug.LogError($"[DynamicPortraits] Could not find Harmony DLL at {fullPath}");
-                    return;
+                    try { if (asm.GetType("HarmonyLib.Harmony", false) != null) { harmonyAssembly = asm; break; } } catch { }
                 }
-
-                Assembly harmonyAssembly = Assembly.LoadFrom(fullPath);
+                if (harmonyAssembly == null)
+                {
+                    string fullPath = Path.Combine(Application.streamingAssetsPath, HarmonyAssemblyPath);
+                    if (!File.Exists(fullPath))
+                    {
+                        if (!missingLogged)
+                        {
+                            missingLogged = true;
+                            Debug.LogWarning($"[DynamicPortraits] Harmony not loaded yet and no DLL at {fullPath}; retrying every few seconds.");
+                        }
+                        return;
+                    }
+                    harmonyAssembly = Assembly.LoadFrom(fullPath);
+                }
                 harmonyType = harmonyAssembly.GetType("HarmonyLib.Harmony");
 
-                if (harmonyType == null) { Debug.LogError("[DynamicPortraits] HarmonyLib.Harmony type not found."); return; }
+                if (harmonyType == null) { Patched = true; Debug.LogError("[DynamicPortraits] HarmonyLib.Harmony type not found."); return; }
 
                 // 2. Create Harmony Instance
                 ConstructorInfo ctor = harmonyType.GetConstructor(new[] { typeof(string) });
@@ -1257,7 +1276,7 @@ var strategies = new List<string>();
                     }
                 }
 
-                if (patchMethod == null) { Debug.LogError("[DynamicPortraits] Patch method not found."); return; }
+                if (patchMethod == null) { Patched = true; Debug.LogError("[DynamicPortraits] Patch method not found."); return; }
 
                 // --- APPLY PATCH 1: Standard Portrait ---
                 PatchTarget(patchMethod, harmonyAssembly, hasFiveParams,
@@ -1290,10 +1309,12 @@ var strategies = new List<string>();
                     Debug.Log("[DynamicPortraits] Advanced Dialogue compatibility applied.");
                 }
 
-                Debug.Log("[DynamicPortraits] Harmony patches applied manually.");
+                Patched = true;
+                Debug.Log("[DynamicPortraits] Harmony patches applied manually (Harmony " + harmonyAssembly.GetName().Version + ").");
             }
             catch (Exception ex)
             {
+                Patched = true;   // don't retry (and patch twice) after a partial failure
                 Debug.LogError($"[DynamicPortraits] Error applying patches: {ex}");
             }
         }
