@@ -1,0 +1,27 @@
+{
+  "Version": "1.0",
+  "Sections": [
+    {
+      "$version": "v1",
+      "Name": "Mood",
+      "Description": "",
+      "IsAdvanced": false,
+      "Keys": [
+        {
+          "$version": "v1",
+          "$type": "DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings.ToggleKey",
+          "Value": true,
+          "Name": "ShiftFromDialogue",
+          "Description": "The portrait mood shifts during a conversation: two lost reaction rolls in a row make the NPC angry, two won make them happy. Resets when the window closes."
+        },
+        {
+          "$version": "v1",
+          "$type": "DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings.ToggleKey",
+          "Value": true,
+          "Name": "AllowExternal",
+          "Description": "Let other mods (Conversation Mode) set the mood and play reactions (greeting and refusal lines, quest accept/decline, tone)."
+        }
+      ]
+    }
+  ]
+}

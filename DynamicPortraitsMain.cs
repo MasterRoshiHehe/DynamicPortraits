@@ -128,6 +128,16 @@ namespace DynamicPortraits
             Instance.audioSource.playOnAwake = false;
             Instance.audioSource.loop = false;
 
+            try
+            {
+                mod.LoadSettingsCallback = Instance.LoadMoodSettings;
+                mod.LoadSettings();
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[DynamicPortraits] Settings not loaded, using defaults: " + e.Message);
+            }
+
             // Use the manual loader instead of HarmonyLib directly
             HarmonyLoader.ApplyPatches();
 
@@ -201,8 +211,9 @@ void Update()
                     currentReactionState = ReactionType.None; 
                     if (audioSource.isPlaying) audioSource.Stop();
                     
-                    if (hadVisualOverride)
+                    if (hadVisualOverride || moodDirty)
                     {
+                        moodDirty = false;
                         RefreshVisuals(); 
                     }
                 }
@@ -211,7 +222,14 @@ void Update()
             {
                 if (activeAnimation != null) 
                     activeAnimation.Tick(dt);
+                if (moodDirty && currentTalkWindow != null && !audioSource.isPlaying)
+                {
+                    moodDirty = false;
+                    RefreshVisuals();
+                }
             }
+
+            TickMoodExpiry();
 
             if (hasPendingRequest && activeAnimation == null && activeLoadCoroutine == null) 
                 InitializeWindowContent();
@@ -233,6 +251,7 @@ void Update()
                     overrideOverlayFrames = null;
                     currentReactionState = ReactionType.None;
                     isLowerMode = false;
+                    ResetMood();
                 }
             }
         }
@@ -337,6 +356,118 @@ void Update()
 
             Vector3 forward = GameManager.Instance.MainCamera.transform.forward;
             if (forward.y < requiredAngle) isLowerMode = true;
+        }
+
+        // =====================================================================================================
+        // DIALOGUE MOOD (v1.3.0)
+        // The mood normally comes from reputation (GetReputationMoodTag). During a conversation it can also be
+        // shifted by what is said: two lost reaction rolls in a row make the NPC angry, two won make them happy.
+        // Other mods (Conversation Mode) can set it too through the public API below, found by reflection:
+        //   DynamicPortraitsMain.MoodApiVersion (const int), SetMood(string mood, float seconds), ClearMood(),
+        //   PlayReaction(string kind). mood = "Ang" | "Hap" | "" (neutral); seconds <= 0 = until the window closes.
+        //   kind = "Win" | "Los" | "Grt". All reset when the talk window closes. Nothing here needs a talk
+        //   window to exist; calls with no window open are ignored.
+        // =====================================================================================================
+        public const int MoodApiVersion = 1;
+        public static bool ShiftFromDialogue = true;   // setting Mood > ShiftFromDialogue
+        public static bool AllowExternalMood = true;   // setting Mood > AllowExternal
+        const int StreakToShift = 2;
+
+        string moodOverride;           // null = none (use reputation); "" / "_Ang" / "_Hap" otherwise
+        float moodOverrideUntil;       // unscaled time, 0 = until the window closes
+        int winStreak, losStreak;
+        bool moodDirty;
+
+        void LoadMoodSettings(DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings.ModSettings settings, DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings.ModSettingsChange change)
+        {
+            try { ShiftFromDialogue = settings.GetBool("Mood", "ShiftFromDialogue"); } catch { }
+            try { AllowExternalMood = settings.GetBool("Mood", "AllowExternal"); } catch { }
+            Debug.Log("[DynamicPortraits] Mood settings: ShiftFromDialogue=" + ShiftFromDialogue + ", AllowExternal=" + AllowExternalMood);
+        }
+
+        string GetMoodTag()
+        {
+            if (moodOverride != null) return moodOverride;
+            return GetReputationMoodTag();
+        }
+
+        static string NormalizeMood(string mood)
+        {
+            if (string.IsNullOrEmpty(mood)) return "";
+            string m = mood.Trim().TrimStart('_').ToLowerInvariant();
+            if (m == "ang" || m == "angry") return Tag_Ang;
+            if (m == "hap" || m == "happy") return Tag_Hap;
+            return "";
+        }
+
+        void ChangeMood(string newOverride, string why)
+        {
+            if (moodOverride == newOverride) return;
+            Debug.Log("[DynamicPortraits] Mood " + (moodOverride ?? "(reputation)") + " -> " + (newOverride ?? "(reputation)") + " (" + why + ")");
+            moodOverride = newOverride;
+            moodDirty = true;
+        }
+
+        void ShiftMoodFromRoll(int result)
+        {
+            if (!ShiftFromDialogue) return;
+            if (result == 2) { winStreak++; losStreak = 0; }
+            else if (result == 0) { losStreak++; winStreak = 0; }
+            else return;
+
+            if (losStreak >= StreakToShift && GetMoodTag() != Tag_Ang)
+                ChangeMood(Tag_Ang, losStreak + " lost rolls in a row");
+            else if (winStreak >= StreakToShift && GetMoodTag() != Tag_Hap)
+                ChangeMood(Tag_Hap, winStreak + " won rolls in a row");
+        }
+
+        void TickMoodExpiry()
+        {
+            if (moodOverride != null && moodOverrideUntil > 0f && Time.unscaledTime >= moodOverrideUntil)
+            {
+                moodOverrideUntil = 0f;
+                ChangeMood(null, "timed mood expired");
+            }
+        }
+
+        void ResetMood()
+        {
+            if (moodOverride != null) Debug.Log("[DynamicPortraits] Mood reset (window closed).");
+            moodOverride = null;
+            moodOverrideUntil = 0f;
+            winStreak = losStreak = 0;
+            moodDirty = false;
+        }
+
+        /// <summary>API: set the portrait mood. "Ang", "Hap" or "" (neutral); seconds &lt;= 0 = until the window closes.</summary>
+        public static void SetMood(string mood, float seconds)
+        {
+            var dp = Instance;
+            if (dp == null || !AllowExternalMood || dp.currentTalkWindow == null) return;
+            string tag = NormalizeMood(mood);
+            dp.moodOverrideUntil = seconds > 0f ? Time.unscaledTime + seconds : 0f;
+            dp.ChangeMood(tag, "SetMood API, " + (seconds > 0f ? seconds + "s" : "whole talk"));
+        }
+
+        /// <summary>API: drop any override and go back to the reputation mood.</summary>
+        public static void ClearMood()
+        {
+            var dp = Instance;
+            if (dp == null || dp.currentTalkWindow == null) return;
+            dp.moodOverrideUntil = 0f;
+            dp.winStreak = dp.losStreak = 0;
+            dp.ChangeMood(null, "ClearMood API");
+        }
+
+        /// <summary>API: play a reaction ("Win", "Los": portrait/sound/overlay as for a reaction roll; "Grt": the greeting). Does not change the mood.</summary>
+        public static void PlayReaction(string kind)
+        {
+            var dp = Instance;
+            if (dp == null || !AllowExternalMood || dp.currentTalkWindow == null || string.IsNullOrEmpty(kind)) return;
+            string k = kind.Trim().TrimStart('_').ToLowerInvariant();
+            if (k == "win") dp.OnReactionRoll(2, false);
+            else if (k == "los") dp.OnReactionRoll(0, false);
+            else if (k == "grt" && dp.overrideTimer <= 0f && !dp.audioSource.isPlaying) dp.InitializeWindowContent();
         }
 
         // =====================================================================================================
@@ -587,10 +718,17 @@ void Update()
 
         public void OnReactionRoll(int result)
         {
+            OnReactionRoll(result, true);
+        }
+
+        void OnReactionRoll(int result, bool fromDialogue)
+        {
             if (currentTalkWindow == null) return;
 
+            if (fromDialogue) ShiftMoodFromRoll(result);
+
             // 1. Determine States
-            string currentMood = GetReputationMoodTag(); 
+            string currentMood = GetMoodTag(); 
             string modeTag = isLowerMode ? Tag_Low : ""; 
             
             string resultTag = "";
@@ -746,7 +884,7 @@ void InitializeWindowContent()
             RefreshVisuals();
             
             string usedCif = DetermineCif(currentRecordId);
-            string mood = GetReputationMoodTag();
+            string mood = GetMoodTag();
             
             // 1. Audio Priority List
             // We search for Greeting-specific sounds first, then fall back to Standard sounds.
@@ -862,7 +1000,7 @@ void InitializeWindowContent()
             Panel portraitPanel = FindPortraitPanel(rootPanel);
             if (portraitPanel == null) return;
 
-            string moodTag = GetReputationMoodTag();
+            string moodTag = GetMoodTag();
             
             if (activeLoadCoroutine != null) StopCoroutine(activeLoadCoroutine);
             

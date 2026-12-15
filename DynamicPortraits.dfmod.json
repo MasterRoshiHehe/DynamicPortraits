@@ -1,6 +1,6 @@
 {
     "ModTitle": "Dynamic Portraits",
-    "ModVersion": "1.2.0",
+    "ModVersion": "1.3.0",
     "ModAuthor": "MasterRoshiHehe",
     "ContactInfo": "https://discord.gg/5qRDf9YyT7",
     "DFUnity_Version": "1.1.1",
@@ -8,6 +8,7 @@
     "GUID": "2185f0a8-a079-4b7f-8460-8cc01d84cb59",
     "Files": [
         "Assets/Game/Mods/DynamicPortraits/DynamicPortraits.dll.bytes",
-        "Assets/Game/Mods/DynamicPortraits/DynamicPortraits.dfmod.json"
+        "Assets/Game/Mods/DynamicPortraits/DynamicPortraits.dfmod.json",
+        "Assets/Game/Mods/DynamicPortraits/modsettings.json"
     ]
 }
