@@ -13,6 +13,8 @@ using DaggerfallWorkshop.Game.UserInterfaceWindows;
 using DaggerfallWorkshop.Utility.AssetInjection;
 using DaggerfallWorkshop.Game.Utility.ModSupport;
 using DaggerfallConnect.Arena2; 
+using DaggerfallWorkshop;
+using FullSerializer;
 
 namespace DynamicPortraits
 {
@@ -294,6 +296,7 @@ void Update()
         public void OnPortraitSet(DaggerfallTalkWindow talkWindow, DaggerfallTalkWindow.FacePortraitArchive archive, int recordId)
         {
             CleanupWindow(talkWindow);
+            currentRecordIdForClick = recordId;
             CheckLowerModeConditions();
             
             activeAnimation = null;
@@ -313,6 +316,15 @@ void Update()
             isLowerMode = false; 
             if (GameManager.Instance.MainCamera == null) return;
 
+            // v1.2.0: an NPC whose NPCFR record has a PortraitFocus "Lower" square uses click areas instead of
+            // the camera pitch: clicking inside the square shows the Lower portrait, anywhere else the Upper one.
+            UpdateClick(currentRecordIdForClick);
+            if (ClickLowerEnabled && ClickLower.HasValue)
+            {
+                isLowerMode = ClickLower.Value;
+                return;
+            }
+
             float npcDist = GetDistanceToNearestNPC(DistFar); 
             if (npcDist < 0) npcDist = 1.5f;
 
@@ -321,6 +333,223 @@ void Update()
 
             Vector3 forward = GameManager.Instance.MainCamera.transform.forward;
             if (forward.y < requiredAngle) isLowerMode = true;
+        }
+
+        // =====================================================================================================
+        // CLICK AREAS (v1.2.0)
+        // Where the player clicked on the NPC's sprite when starting the conversation, and whether that was
+        // inside the "Lower" square set per NPC in the Weeberfall editor (NPCFR JSON, "PortraitFocus").
+        // Public so other mods (Conversation Mode) can read it; they should read it, not compute their own.
+        // =====================================================================================================
+        public const int ClickApiVersion = 1;
+        /// <summary>Use click areas to choose Lower/Upper where a Lower square exists (else the camera-pitch rule).</summary>
+        public static bool ClickLowerEnabled = true;
+        /// <summary>True when the last activation ray hit the NPC's billboard plane; ClickU/ClickV are valid.</summary>
+        public static bool HasClick;
+        /// <summary>Click point on the billboard, 0..1: U left to right, V top to bottom.</summary>
+        public static float ClickU, ClickV;
+        /// <summary>Billboard height / width (to turn a square's Size, a fraction of the height, into U units).</summary>
+        public static float ClickHW = 1f;
+        /// <summary>Inside the Lower square (true), outside (false), or no Lower square / no click (null).</summary>
+        public static bool? ClickLower;
+        /// <summary>The Lower square used (centre X,Y and Size, fractions of the billboard height).</summary>
+        public static bool HasLowerSquare;
+        public static float LowerX, LowerY, LowerSize;
+
+        int currentRecordIdForClick = -1;
+
+        class ClickRecord { public int Archive = -1, Record = -1, ReplaceArchive = -1, ReplaceRecord = -1, Portrait = -1; public bool HasLower; public float X, Y, Size; }
+        static List<ClickRecord> clickRecords;
+
+        void UpdateClick(int portraitId)
+        {
+            HasClick = false;
+            ClickLower = null;
+            HasLowerSquare = false;
+            try
+            {
+                Camera cam = GameManager.Instance.MainCamera;
+                if (cam == null) return;
+                Ray ray = ActivationRay(cam);
+                StaticNPC npc = null;
+                RaycastHit hit;
+                if (Physics.Raycast(ray, out hit, 10f))
+                    npc = hit.transform.GetComponentInParent<StaticNPC>() ?? hit.transform.GetComponentInChildren<StaticNPC>();
+                if (npc == null && TalkManager.Instance != null && TalkManager.Instance.CurrentNPCType == TalkManager.NPCType.Static)
+                    npc = TalkManager.Instance.StaticNPC;
+                if (npc == null) return;
+
+                Renderer rend = null;
+                foreach (Renderer r in npc.GetComponentsInChildren<Renderer>(true))
+                    if (r is MeshRenderer) { rend = r; break; }
+                if (rend == null) return;
+                Bounds b = rend.bounds;
+                float w = Mathf.Sqrt(b.size.x * b.size.x + b.size.z * b.size.z);
+                float h = b.size.y;
+                if (w < 0.01f || h < 0.01f) return;
+
+                Vector3 facing = -cam.transform.forward;
+                facing.y = 0f;
+                if (facing.sqrMagnitude < 1e-4f) facing = -ray.direction;
+                facing.y = 0f;
+                facing.Normalize();
+                Vector3 right = cam.transform.right;
+                right.y = 0f;
+                if (right.sqrMagnitude < 1e-4f) right = Vector3.right;
+                right.Normalize();
+                Vector3 feet = new Vector3(b.center.x, b.min.y, b.center.z);
+                float enter;
+                if (!new Plane(facing, feet).Raycast(ray, out enter)) return;
+                Vector3 p = ray.GetPoint(enter);
+                ClickU = Vector3.Dot(p - feet, right) / w + 0.5f;
+                ClickV = 1f - (p.y - feet.y) / h;
+                ClickHW = h / w;
+                HasClick = true;
+
+                ClickRecord rec = FindClickRecord(npc, portraitId);
+                if (rec != null && rec.HasLower)
+                {
+                    HasLowerSquare = true;
+                    LowerX = rec.X; LowerY = rec.Y; LowerSize = rec.Size;
+                    float halfU = rec.Size * ClickHW * 0.5f, halfV = rec.Size * 0.5f;
+                    ClickLower = Mathf.Abs(ClickU - rec.X) <= halfU && Mathf.Abs(ClickV - rec.Y) <= halfV;
+                }
+                Debug.Log(string.Format("[DynamicPortraits] Click on NPC at u {0:0.00} v {1:0.00}: {2}.", ClickU, ClickV,
+                    !ClickLower.HasValue ? "no Lower square, camera pitch decides" : ClickLower.Value ? "Lower portrait" : "Upper portrait"));
+            }
+            catch (Exception ex)
+            {
+                HasClick = false;
+                ClickLower = null;
+                Debug.LogWarning("[DynamicPortraits] Click area failed: " + ex.Message);
+            }
+        }
+
+        // The same ray PlayerActivate fires: from the mouse cursor when it is free, else from the crosshair.
+        static Ray ActivationRay(Camera cam)
+        {
+            try
+            {
+                if (GameManager.Instance.PlayerMouseLook.cursorActive)
+                {
+                    if (DaggerfallUnity.Settings.RetroRenderingMode > 0 && cam.targetTexture != null)
+                    {
+                        float largeHud = 0;
+                        if (DaggerfallUI.Instance.DaggerfallHUD != null && DaggerfallUI.Instance.DaggerfallHUD.LargeHUD.Enabled && DaggerfallUnity.Settings.LargeHUDDocked)
+                            largeHud = DaggerfallUI.Instance.DaggerfallHUD.LargeHUD.ScreenHeight;
+                        float xm = Input.mousePosition.x / Screen.width;
+                        float ym = (Input.mousePosition.y - largeHud) / (Screen.height - largeHud);
+                        return cam.ScreenPointToRay(new Vector2(cam.targetTexture.width * xm, cam.targetTexture.height * ym));
+                    }
+                    return cam.ScreenPointToRay(Input.mousePosition);
+                }
+            }
+            catch { }
+            return new Ray(cam.transform.position, cam.transform.forward);
+        }
+
+        static ClickRecord FindClickRecord(StaticNPC npc, int portrait)
+        {
+            if (clickRecords == null)
+                LoadClickRecords();
+            if (clickRecords.Count == 0 || npc == null)
+                return null;
+            int archive = npc.Data.billboardArchiveIndex;
+            int record = npc.Data.billboardRecordIndex;
+            ClickRecord byTexture = null, byPortrait = null;
+            foreach (ClickRecord r in clickRecords)
+            {
+                bool tex = (r.Archive == archive && r.Record == record) || (r.ReplaceArchive == archive && r.ReplaceRecord == record);
+                bool por = portrait >= 0 && r.Portrait == portrait;
+                if (tex && por) return r;
+                if (tex && byTexture == null) byTexture = r;
+                if (por && byPortrait == null) byPortrait = r;
+            }
+            return byPortrait ?? byTexture;
+        }
+
+        // NPC Flat Replacer files: loose StreamingAssets/FlatReplacements/*.json and FlatReplacements JSONs in mod bundles.
+        static void LoadClickRecords()
+        {
+            clickRecords = new List<ClickRecord>();
+            try
+            {
+                string dir = Path.Combine(Application.streamingAssetsPath, "FlatReplacements");
+                if (Directory.Exists(dir))
+                    foreach (string f in Directory.GetFiles(dir, "*.json"))
+                        ParseClickJson(File.ReadAllText(f));
+            }
+            catch (Exception ex) { Debug.LogWarning("[DynamicPortraits] Click areas, loose files: " + ex.Message); }
+            try
+            {
+                if (ModManager.Instance != null)
+                    foreach (Mod m in ModManager.Instance.GetAllMods())
+                    {
+                        if (m == null || !m.Enabled || m.ModInfo == null || m.ModInfo.Files == null) continue;
+                        foreach (string path in m.ModInfo.Files)
+                        {
+                            string p = path.Replace('\\', '/');
+                            if (!p.EndsWith(".json", StringComparison.OrdinalIgnoreCase) || p.IndexOf("/FlatReplacements/", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                            TextAsset ta = m.GetAsset<TextAsset>(Path.GetFileName(p));
+                            if (ta != null) ParseClickJson(ta.text);
+                        }
+                    }
+            }
+            catch (Exception ex) { Debug.LogWarning("[DynamicPortraits] Click areas, mod files: " + ex.Message); }
+            int lower = 0;
+            foreach (ClickRecord r in clickRecords) if (r.HasLower) lower++;
+            Debug.Log("[DynamicPortraits] Click areas: " + lower + " NPC record(s) with a Lower square.");
+        }
+
+        static void ParseClickJson(string text)
+        {
+            if (string.IsNullOrEmpty(text) || text.IndexOf("PortraitFocus", StringComparison.Ordinal) < 0) return;
+            if (text[0] == '\uFEFF') text = text.Substring(1);
+            fsData data;
+            if (fsJsonParser.Parse(text, out data).Failed || data == null || !data.IsList) return;
+            foreach (fsData item in data.AsList)
+            {
+                if (item == null || !item.IsDictionary) continue;
+                var d = item.AsDictionary;
+                fsData focus;
+                if (!d.TryGetValue("PortraitFocus", out focus) || focus == null || !focus.IsDictionary) continue;
+                fsData lower;
+                if (!focus.AsDictionary.TryGetValue("Lower", out lower) || lower == null || !lower.IsDictionary) continue;
+                var ld = lower.AsDictionary;
+                var rec = new ClickRecord
+                {
+                    Archive = JsonInt(d, "TextureArchive"),
+                    Record = JsonInt(d, "TextureRecord"),
+                    ReplaceArchive = JsonInt(d, "ReplaceTextureArchive"),
+                    ReplaceRecord = JsonInt(d, "ReplaceTextureRecord"),
+                    Portrait = JsonInt(d, "FlatPortrait"),
+                    X = JsonFloat(ld, "X", 0.5f), Y = JsonFloat(ld, "Y", 0.5f), Size = JsonFloat(ld, "Size", 0f),
+                };
+                rec.HasLower = rec.Size > 0.0001f;
+                if (rec.HasLower) clickRecords.Add(rec);
+            }
+        }
+
+        static int JsonInt(Dictionary<string, fsData> d, string key)
+        {
+            fsData v;
+            if (!d.TryGetValue(key, out v) || v == null) return -1;
+            if (v.IsInt64) return (int)v.AsInt64;
+            if (v.IsDouble) return (int)v.AsDouble;
+            int i;
+            if (v.IsString && int.TryParse(v.AsString, out i)) return i;
+            return -1;
+        }
+
+        static float JsonFloat(Dictionary<string, fsData> d, string key, float fallback)
+        {
+            fsData v;
+            if (!d.TryGetValue(key, out v) || v == null) return fallback;
+            if (v.IsDouble) return (float)v.AsDouble;
+            if (v.IsInt64) return v.AsInt64;
+            float f;
+            if (v.IsString && float.TryParse(v.AsString, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out f)) return f;
+            return fallback;
         }
 
         float GetDistanceToNearestNPC(float maxRange)
