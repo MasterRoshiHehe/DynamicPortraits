@@ -14,3 +14,9 @@ row = angry (`_Ang`), two won = happy (`_Hap`). It resets when the window closes
 Mood > AllowExternal (both on by default). Other mods can call, by reflection on `DynamicPortraits.DynamicPortraitsMain`
 (static, `MoodApiVersion` = 1): `SetMood("Ang"|"Hap"|"", seconds)` (seconds <= 0: until the window closes),
 `ClearMood()`, `PlayReaction("Win"|"Los"|"Grt")`. Calls with no talk window open are ignored.
+
+## Lower / Upper API (1.4.0)
+Other mods can switch the open conversation between the Lower and Upper portrait: static `SetLower(bool)` on
+`DynamicPortraits.DynamicPortraitsMain` (`LowerApiVersion` = 1). The choice holds until the talk window closes.
+`IsLower` tells the current mode, `LowerSwitchCount` goes up on every switch. DP only swaps the frames (a running
+reaction is dropped); fades and camera moves are up to the caller. Used by Conversation Mode's "Eyes up here".

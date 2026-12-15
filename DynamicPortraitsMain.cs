@@ -251,6 +251,7 @@ void Update()
                     overrideOverlayFrames = null;
                     currentReactionState = ReactionType.None;
                     isLowerMode = false;
+                    lowerOverride = null;
                     ResetMood();
                 }
             }
@@ -342,6 +343,11 @@ void Update()
             // v1.2.0: an NPC whose NPCFR record has a PortraitFocus "Lower" square uses click areas instead of
             // the camera pitch: clicking inside the square shows the Lower portrait, anywhere else the Upper one.
             UpdateClick(currentRecordIdForClick);
+            if (lowerOverride.HasValue)
+            {
+                isLowerMode = lowerOverride.Value;
+                return;
+            }
             if (ClickLowerEnabled && ClickLower.HasValue)
             {
                 isLowerMode = ClickLower.Value;
@@ -468,6 +474,43 @@ void Update()
             if (k == "win") dp.OnReactionRoll(2, false);
             else if (k == "los") dp.OnReactionRoll(0, false);
             else if (k == "grt" && dp.overrideTimer <= 0f && !dp.audioSource.isPlaying) dp.InitializeWindowContent();
+        }
+
+        // =====================================================================================================
+        // LOWER / UPPER API (v1.4.0)
+        // Other mods (Conversation Mode's "Eyes up here") can switch the open conversation between the Lower and
+        // Upper portrait. The choice holds until the talk window closes (a portrait set again later in the same
+        // talk keeps it). Found by reflection: LowerApiVersion (const int), SetLower(bool), IsLower,
+        // LowerSwitchCount (bumped on every switch, so callers can see that it happened).
+        // DP only swaps the portrait frames; any fade or camera move belongs to the caller.
+        // =====================================================================================================
+        public const int LowerApiVersion = 1;
+        public static int LowerSwitchCount;
+        public static bool IsLower { get { return isLowerMode; } }
+        bool? lowerOverride;
+
+        /// <summary>API: show the Lower (true) or Upper (false) portrait for the rest of this conversation.</summary>
+        public static void SetLower(bool lower)
+        {
+            var dp = Instance;
+            if (dp == null || dp.currentTalkWindow == null) return;
+            dp.lowerOverride = lower;
+            if (isLowerMode == lower) return;
+            isLowerMode = lower;
+            LowerSwitchCount++;
+            Debug.Log("[DynamicPortraits] Portrait switched to " + (lower ? "Lower" : "Upper") + " by API.");
+            // Drop a running reaction (its frames belong to the old mode) and show the new mode now.
+            if (dp.overrideTimer > 0f)
+            {
+                dp.overrideTimer = 0f;
+                dp.CleanupTextures(true);
+                dp.overridePortraitFrames = null;
+                dp.overrideOverlayFrames = null;
+                dp.currentReactionState = ReactionType.None;
+            }
+            if (dp.audioSource != null && dp.audioSource.isPlaying) dp.audioSource.Stop();
+            dp.moodDirty = false;
+            dp.RefreshVisuals();
         }
 
         // =====================================================================================================
