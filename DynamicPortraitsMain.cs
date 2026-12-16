@@ -152,6 +152,14 @@ void Update()
                 HarmonyLoader.ApplyPatches();
             if (DaggerfallUI.Instance == null || !(DaggerfallUI.UIManager.TopWindow is DaggerfallTalkWindow))
                 lastFrameWithoutTalk = Time.frameCount;
+            // v1.4.2: read the click areas (all NPCFR JSONs) once in the game, not on the first conversation.
+            if (clickRecords == null && Time.realtimeSinceStartup > 10f && GameManager.Instance != null && GameManager.Instance.IsPlayingGame()
+                && DaggerfallUI.Instance != null && DaggerfallUI.UIManager.TopWindow is DaggerfallHUD)
+            {
+                var pw = System.Diagnostics.Stopwatch.StartNew();
+                LoadClickRecords();
+                Debug.Log(string.Format("[DynamicPortraits] Click areas preloaded in {0:0.0} ms.", pw.Elapsed.TotalMilliseconds));
+            }
 
             if (overrideTimer > 0)
             {
