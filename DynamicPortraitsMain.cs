@@ -142,7 +142,7 @@ namespace DynamicPortraits
             HarmonyLoader.ApplyPatches();
 
             mod.IsReady = true;
-            Debug.Log("[DynamicPortraits] Initialized (Standalone Mode).");
+            Debug.Log("[DynamicPortraits] Initialized (Standalone Mode), version " + (mod != null ? mod.ModInfo.ModVersion : "?") + ".");
         }
 
 void Update()
@@ -1367,61 +1367,91 @@ var strategies = new List<string>();
             list.Sort((a, b) => a.Key.CompareTo(b.Key));
             if (list.Count > PreloadMaxNpcs) list.RemoveRange(PreloadMaxNpcs, list.Count - PreloadMaxNpcs);
 
+            // v1.5.1: two passes, so every nearby NPC's first conversation is covered before any mood art:
+            // pass 1 = Upper + Lower loops, pass 2 = the mood loops. Bundle frames are requested together
+            // (all frames of a loop at once, loaded on Unity's loading thread); loose PNGs one per frame.
+            var cifs = new Dictionary<int, string>();
             foreach (var entry in list)
             {
                 int rec = entry.Value;
-                // the cif: the first candidate that has frame 0 (cached for DetermineCif)
-                string cif = null;
+                string cif;
                 if (!cifByRecord.TryGetValue(rec, out cif))
                 {
+                    cif = null;
                     foreach (string c in PortraitCifCandidates)
                     {
-                        while (currentTalkWindow != null) yield return null;
-                        sw.Reset(); sw.Start();
-                        bool has = GetFrame(c + "_" + rec + "-0") != null;
-                        double ms = sw.Elapsed.TotalMilliseconds; mainMs += ms; worstMs = Math.Max(worstMs, ms);
-                        yield return null;
-                        if (has) { cif = c; break; }
+                        if (FrameSource(c + "_" + rec + "-0") != 0) { cif = c; break; }
                     }
+                    if (cif == null)
+                        foreach (string c in PortraitCifCandidates)
+                        {
+                            // vanilla CIF/RCI faces (no replacement file): found through TextureReplacement only
+                            while (currentTalkWindow != null) yield return null;
+                            bool has = GetFrame(c + "_" + rec + "-0") != null;
+                            yield return null;
+                            if (has) { cif = c; break; }
+                        }
                     cifByRecord[rec] = cif;
                 }
-                if (cif == null) continue;
-                npcs++;
-                foreach (string suffix in PreloadSuffixes)
+                if (cif != null) { cifs[rec] = cif; npcs++; }
+            }
+            string[][] passes = { new[] { "", "_Low" }, new[] { "_Hap", "_Ang", "_Low_Hap", "_Low_Ang" } };
+            int pass1Frames = 0;
+            double pass1Secs = 0;
+            for (int pass = 0; pass < passes.Length; pass++)
+            {
+                foreach (var entry in list)
                 {
-                    for (int f = 0; f < MaxFramesPerPortrait; f++)
+                    string cif;
+                    if (!cifs.TryGetValue(entry.Value, out cif)) continue;
+                    foreach (string suffix in passes[pass])
                     {
-                        string name = cif + "_" + rec + suffix + "-" + f;
-                        if (InCache(name)) { if (frameMiss.Contains(name)) break; continue; }
-                        while (currentTalkWindow != null) yield return null;   // never compete with an open conversation
-                        // Bundle: load on Unity's loading thread; loose PNG: read + decode here (one per frame).
-                        Mod owner = null;
-                        if (!File.Exists(Path.Combine(Application.streamingAssetsPath, "Textures", "CifRci", name + ".png")) && ModManager.Instance != null)
-                            foreach (Mod m in ModManager.Instance.EnumerateModsReverse())
-                                if (m.Enabled && m.AssetBundle != null && m.AssetBundle.Contains(name)) { owner = m; break; }
-                        Texture2D t = null;
-                        if (owner != null)
+                        var requests = new List<KeyValuePair<string, AssetBundleRequest>>();
+                        for (int f = 0; f < MaxFramesPerPortrait; f++)
                         {
-                            AssetBundleRequest req = owner.AssetBundle.LoadAssetAsync<Texture2D>(name);
-                            yield return req;
-                            t = req.asset as Texture2D;
-                            if (t != null) StoreFrame(name, t); else frameMiss.Add(name);
+                            string name = cif + "_" + entry.Value + suffix + "-" + f;
+                            if (InCache(name)) { if (frameMiss.Contains(name)) break; continue; }
+                            Mod owner;
+                            int src = FrameSource(name, out owner);
+                            if (src == 0) { frameMiss.Add(name); break; }
+                            while (currentTalkWindow != null) yield return null;   // never compete with an open conversation
+                            if (src == 2)
+                                requests.Add(new KeyValuePair<string, AssetBundleRequest>(name, owner.AssetBundle.LoadAssetAsync<Texture2D>(name)));
+                            else
+                            {
+                                sw.Reset(); sw.Start();
+                                if (GetFrame(name) != null) frames++;
+                                double ms = sw.Elapsed.TotalMilliseconds; mainMs += ms; worstMs = Math.Max(worstMs, ms);
+                                yield return null;
+                            }
                         }
-                        else
+                        foreach (var kv in requests)
                         {
-                            sw.Reset(); sw.Start();
-                            t = GetFrame(name);
-                            double ms = sw.Elapsed.TotalMilliseconds; mainMs += ms; worstMs = Math.Max(worstMs, ms);
-                            yield return null;
+                            if (!kv.Value.isDone) yield return kv.Value;
+                            Texture2D t = kv.Value.asset as Texture2D;
+                            if (t != null) { StoreFrame(kv.Key, t); frames++; } else frameMiss.Add(kv.Key);
                         }
-                        if (t == null) break;
-                        frames++;
+                        yield return null;
                     }
                 }
+                if (pass == 0) { pass1Frames = frames; pass1Secs = total.Elapsed.TotalSeconds; }
             }
+            Debug.Log(string.Format("[DynamicPortraits] Preload ({0}): Upper + Lower of {1} NPC(s) ready after {2:0.0} s ({3} frames).", why, npcs, pass1Secs, pass1Frames));
             Debug.Log(string.Format("[DynamicPortraits] Preload ({0}): {1} NPC portrait(s), {2} frame(s) in {3:0.0} s; main-thread load time {4:0.0} ms (worst frame {5:0.0} ms).",
                 why, npcs, frames, total.Elapsed.TotalSeconds, mainMs, worstMs));
             preloadRunning = false;
+        }
+
+        // Where a frame lives without loading it: 1 loose PNG, 2 a mod bundle (owner), 0 nowhere found.
+        static int FrameSource(string name) { Mod m; return FrameSource(name, out m); }
+        static int FrameSource(string name, out Mod owner)
+        {
+            owner = null;
+            if (File.Exists(Path.Combine(Application.streamingAssetsPath, "Textures", "CifRci", name + ".png"))) return 1;
+            if (ModManager.Instance != null)
+                foreach (Mod m in ModManager.Instance.EnumerateModsReverse())
+                    if (m.Enabled && m.AssetBundle != null && m.AssetBundle.Contains(name)) { owner = m; return 2; }
+            return 0;
         }
 
         // The portrait an NPC will show: its NPC Flat Replacer record's FlatPortrait (else -1).
