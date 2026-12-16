@@ -152,6 +152,7 @@ void Update()
                 HarmonyLoader.ApplyPatches();
             if (DaggerfallUI.Instance == null || !(DaggerfallUI.UIManager.TopWindow is DaggerfallTalkWindow))
                 lastFrameWithoutTalk = Time.frameCount;
+            TickPreload();
             // v1.4.2: read the click areas (all NPCFR JSONs) once in the game, not on the first conversation.
             if (clickRecords == null && Time.realtimeSinceStartup > 10f && GameManager.Instance != null && GameManager.Instance.IsPlayingGame()
                 && DaggerfallUI.Instance != null && DaggerfallUI.UIManager.TopWindow is DaggerfallHUD)
@@ -330,6 +331,19 @@ void Update()
 
         public void OnPortraitSet(DaggerfallTalkWindow talkWindow, DaggerfallTalkWindow.FacePortraitArchive archive, int recordId)
         {
+            // v1.5.0 (user: Upper portrait flashed for a frame after declining a quest): the game sets the same
+            // portrait again during the conversation (after a quest box). That put the plain portrait on the panel
+            // and reloaded everything next frame. Same window + same portrait: keep the running animation and put
+            // its current frame straight back.
+            if (talkWindow == currentTalkWindow && recordId == currentRecordId && archive == currentArchive
+                && activeAnimation != null && activeAnimation.panel != null && activeAnimation.loopFrames != null && activeAnimation.loopFrames.Count > 0)
+            {
+                Texture2D keep = activeAnimation.loopFrames[Mathf.Clamp(activeAnimation.currentFrame, 0, activeAnimation.loopFrames.Count - 1)];
+                if (overrideTimer > 0f && overridePortraitFrames != null && overridePortraitFrames.Count > 0)
+                    keep = overridePortraitFrames[Mathf.Clamp(overrideFrameIndex, 0, overridePortraitFrames.Count - 1) % overridePortraitFrames.Count];
+                activeAnimation.panel.BackgroundTexture = keep;
+                return;
+            }
             CleanupWindow(talkWindow);
             currentRecordIdForClick = recordId;
             CheckLowerModeConditions();
@@ -670,6 +684,7 @@ void Update()
         static void LoadClickRecords()
         {
             clickRecords = new List<ClickRecord>();
+            portraitRecords = new List<ClickRecord>();
             try
             {
                 string dir = Path.Combine(Application.streamingAssetsPath, "FlatReplacements");
@@ -701,7 +716,7 @@ void Update()
 
         static void ParseClickJson(string text)
         {
-            if (string.IsNullOrEmpty(text) || text.IndexOf("PortraitFocus", StringComparison.Ordinal) < 0) return;
+            if (string.IsNullOrEmpty(text) || text.IndexOf("FlatPortrait", StringComparison.Ordinal) < 0) return;
             if (text[0] == '\uFEFF') text = text.Substring(1);
             fsData data;
             if (fsJsonParser.Parse(text, out data).Failed || data == null || !data.IsList) return;
@@ -709,6 +724,14 @@ void Update()
             {
                 if (item == null || !item.IsDictionary) continue;
                 var d = item.AsDictionary;
+                // v1.5.0: every record's portrait (for the preload), Lower square or not
+                var pr = new ClickRecord
+                {
+                    Archive = JsonInt(d, "TextureArchive"), Record = JsonInt(d, "TextureRecord"),
+                    ReplaceArchive = JsonInt(d, "ReplaceTextureArchive"), ReplaceRecord = JsonInt(d, "ReplaceTextureRecord"),
+                    Portrait = JsonInt(d, "FlatPortrait"),
+                };
+                if (pr.Portrait >= 0) portraitRecords.Add(pr);
                 fsData focus;
                 if (!d.TryGetValue("PortraitFocus", out focus) || focus == null || !focus.IsDictionary) continue;
                 fsData lower;
@@ -1144,14 +1167,18 @@ var strategies = new List<string>();
                 timer = 0f 
             };
 
-            yield return null; 
+            // v1.5.0: frames already in the cache (preloaded) are added at once, so the loop never plays while it is
+            // still growing (that wrapped early: 0,1,0,1,2,... = flicker when a portrait or mood came up).
+            if (!InCache($"{usedCif}_{recordId}{usedSuffix}-1"))
+                yield return null;
 
             for (int f = 1; f < MaxFramesPerPortrait; f++)
             {
+                bool cached = InCache($"{usedCif}_{recordId}{usedSuffix}-{f}");
                 Texture2D tex = TryLoadSingleFrame(usedCif, recordId, usedSuffix, f);
                 if (tex == null) break; 
                 if (activeAnimation != null && activeAnimation.loopFrames != null) activeAnimation.loopFrames.Add(tex);
-                yield return null; 
+                if (!cached) yield return null; 
             }
 
             LoadLoopConfig(usedCif, recordId, usedSuffix, activeAnimation.loopFrames);
@@ -1160,30 +1187,8 @@ var strategies = new List<string>();
 
         Texture2D TryLoadSingleFrame(string cifName, int record, string suffix, int frame)
         {
-            bool isCustom = !string.IsNullOrEmpty(suffix);
-            string textureName = $"{cifName}_{record}{suffix}-{frame}";
-            Texture2D tex = null;
-
-            if (isCustom)
-            {
-                // PRIORITY FIX: Check Disk (Loose File) First
-                string path = Path.Combine(Application.streamingAssetsPath, "Textures", "CifRci", textureName + ".png");
-                if (File.Exists(path)) return LoadTexture(path); 
-
-                // Check Mod System Second
-                if (ModManager.Instance != null && ModManager.Instance.TryGetAsset<Texture2D>(textureName, false, out Texture2D loadedTex))
-                    return loadedTex;
-            }
-
-            if (!isCustom)
-            {
-                if (TextureReplacement.TryImportCifRci(cifName, record, frame, true, out tex))
-                {
-                    tex.filterMode = FilterMode.Point;
-                    return tex;
-                }
-            }
-            return null;
+            // v1.5.0: one cached path for Upper and custom frames (same names as TextureReplacement's CifRci).
+            return GetFrame($"{cifName}_{record}{suffix}-{frame}");
         }
 
         bool AttemptPlayAudio(string fileNameNoExt, bool isReaction)
@@ -1241,13 +1246,195 @@ var strategies = new List<string>();
         const double SliceBudgetMs = 6.0;
         bool slicing;
 
-        Texture2D LoadFrameByName(string texName)
+        Texture2D LoadFrameByName(string texName) { return GetFrame(texName); }
+
+        // =====================================================================================================
+        // FRAME CACHE + PRELOAD (v1.5.0, user: stutter when a conversation opens / a mood or reaction starts)
+        // Every portrait frame ("{cif}_{record}{suffix}-{frame}") goes through GetFrame: loaded once, then kept for
+        // the session (misses too). Before, Upper frames came through TextureReplacement.TryImportCifRci, which
+        // loads from the mod bundle WITHOUT DFU's asset cache, on every open, mood change and reaction (and
+        // DetermineCif loaded frame 0 of every candidate each time). Loose PNGs were read and decoded each time.
+        // After a transition or a game load the portraits of the NPCs around the player are loaded in the
+        // background (bundle: async, loose PNG: one per frame), nearest first, so the first conversation and
+        // the first Lower/mood switch find them ready.
+        // =====================================================================================================
+        const string CachedTexTag = "DynamicPortrait_Cached";
+        static readonly Dictionary<string, Texture2D> frameCache = new Dictionary<string, Texture2D>(StringComparer.OrdinalIgnoreCase);
+        static readonly HashSet<string> frameMiss = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        static readonly List<Texture2D> ownedCache = new List<Texture2D>();
+        static readonly Dictionary<int, string> cifByRecord = new Dictionary<int, string>();
+        public static bool PreloadEnabled = true;
+        public const float PreloadRadius = 30f;
+        public const int PreloadMaxNpcs = 24;
+        static readonly string[] PreloadSuffixes = { "", "_Low", "_Hap", "_Ang", "_Low_Hap", "_Low_Ang" };
+
+        Texture2D GetFrame(string texName)
+        {
+            Texture2D t;
+            if (frameCache.TryGetValue(texName, out t))
+            {
+                if (t != null) return t;
+                frameCache.Remove(texName);
+            }
+            if (frameMiss.Contains(texName)) return null;
+            t = LoadFrameRaw(texName);
+            if (t == null) { frameMiss.Add(texName); return null; }
+            StoreFrame(texName, t);
+            return t;
+        }
+
+        static bool InCache(string texName) { Texture2D t; return (frameCache.TryGetValue(texName, out t) && t != null) || frameMiss.Contains(texName); }
+
+        static void StoreFrame(string texName, Texture2D t)
+        {
+            if (t.name == CustomTexTag) { t.name = CachedTexTag; ownedCache.Add(t); }   // ours: never destroyed by CleanupTextures
+            t.filterMode = FilterMode.Point;
+            frameCache[texName] = t;
+        }
+
+        Texture2D LoadFrameRaw(string texName)
         {
             string path = Path.Combine(Application.streamingAssetsPath, "Textures", "CifRci", texName + ".png");
             if (File.Exists(path)) return LoadTexture(path);
             if (ModManager.Instance != null && ModManager.Instance.TryGetAsset<Texture2D>(texName, false, out Texture2D modTex)) return modTex;
             return null;
         }
+
+        // A new place: drop the old portraits (loose-file textures are ours to destroy; bundle assets belong to DFU's
+        // cache), never while a conversation is open.
+        void ClearFrameCache()
+        {
+            if (currentTalkWindow != null) return;
+            foreach (Texture2D t in ownedCache) if (t != null) Destroy(t);
+            ownedCache.Clear();
+            frameCache.Clear();
+        }
+
+        float preloadAt = -1f;
+        bool preloadHooked, preloadRunning;
+        string preloadWhy;
+
+        void SchedulePreload(string why)
+        {
+            if (!PreloadEnabled) return;
+            preloadAt = Time.realtimeSinceStartup + 2.5f;
+            preloadWhy = why;
+        }
+
+        void TickPreload()
+        {
+            if (!preloadHooked)
+            {
+                preloadHooked = true;
+                PlayerEnterExit.OnTransitionInterior += e => SchedulePreload("entered a building");
+                PlayerEnterExit.OnTransitionExterior += e => SchedulePreload("went outside");
+                PlayerEnterExit.OnTransitionDungeonInterior += e => SchedulePreload("entered a dungeon");
+                PlayerEnterExit.OnTransitionDungeonExterior += e => SchedulePreload("left a dungeon");
+                DaggerfallWorkshop.Game.Serialization.SaveLoadManager.OnLoad += sd => SchedulePreload("game loaded");
+                SchedulePreload("mod started");
+            }
+            if (preloadAt < 0f || preloadRunning || Time.realtimeSinceStartup < preloadAt) return;
+            if (GameManager.Instance == null || !GameManager.Instance.IsPlayingGame() || DaggerfallUI.Instance == null
+                || !(DaggerfallUI.UIManager.TopWindow is DaggerfallHUD))
+                return;
+            preloadAt = -1f;
+            ClearFrameCache();
+            StartCoroutine(PreloadRoutine(preloadWhy));
+        }
+
+        IEnumerator PreloadRoutine(string why)
+        {
+            preloadRunning = true;
+            var total = System.Diagnostics.Stopwatch.StartNew();
+            double mainMs = 0, worstMs = 0;
+            int npcs = 0, frames = 0;
+            var sw = new System.Diagnostics.Stopwatch();
+            if (clickRecords == null) LoadClickRecords();
+            yield return null;
+
+            Vector3 me = GameManager.Instance.PlayerObject != null ? GameManager.Instance.PlayerObject.transform.position : Vector3.zero;
+            var list = new List<KeyValuePair<float, int>>();
+            var seen = new HashSet<int>();
+            foreach (StaticNPC npc in FindObjectsOfType<StaticNPC>())
+            {
+                if (npc == null) continue;
+                float d = (npc.transform.position - me).sqrMagnitude;
+                if (d > PreloadRadius * PreloadRadius) continue;
+                int portrait = PortraitFor(npc);
+                if (portrait < 0 || !seen.Add(portrait)) continue;
+                list.Add(new KeyValuePair<float, int>(d, portrait));
+            }
+            list.Sort((a, b) => a.Key.CompareTo(b.Key));
+            if (list.Count > PreloadMaxNpcs) list.RemoveRange(PreloadMaxNpcs, list.Count - PreloadMaxNpcs);
+
+            foreach (var entry in list)
+            {
+                int rec = entry.Value;
+                // the cif: the first candidate that has frame 0 (cached for DetermineCif)
+                string cif = null;
+                if (!cifByRecord.TryGetValue(rec, out cif))
+                {
+                    foreach (string c in PortraitCifCandidates)
+                    {
+                        while (currentTalkWindow != null) yield return null;
+                        sw.Reset(); sw.Start();
+                        bool has = GetFrame(c + "_" + rec + "-0") != null;
+                        double ms = sw.Elapsed.TotalMilliseconds; mainMs += ms; worstMs = Math.Max(worstMs, ms);
+                        yield return null;
+                        if (has) { cif = c; break; }
+                    }
+                    cifByRecord[rec] = cif;
+                }
+                if (cif == null) continue;
+                npcs++;
+                foreach (string suffix in PreloadSuffixes)
+                {
+                    for (int f = 0; f < MaxFramesPerPortrait; f++)
+                    {
+                        string name = cif + "_" + rec + suffix + "-" + f;
+                        if (InCache(name)) { if (frameMiss.Contains(name)) break; continue; }
+                        while (currentTalkWindow != null) yield return null;   // never compete with an open conversation
+                        // Bundle: load on Unity's loading thread; loose PNG: read + decode here (one per frame).
+                        Mod owner = null;
+                        if (!File.Exists(Path.Combine(Application.streamingAssetsPath, "Textures", "CifRci", name + ".png")) && ModManager.Instance != null)
+                            foreach (Mod m in ModManager.Instance.EnumerateModsReverse())
+                                if (m.Enabled && m.AssetBundle != null && m.AssetBundle.Contains(name)) { owner = m; break; }
+                        Texture2D t = null;
+                        if (owner != null)
+                        {
+                            AssetBundleRequest req = owner.AssetBundle.LoadAssetAsync<Texture2D>(name);
+                            yield return req;
+                            t = req.asset as Texture2D;
+                            if (t != null) StoreFrame(name, t); else frameMiss.Add(name);
+                        }
+                        else
+                        {
+                            sw.Reset(); sw.Start();
+                            t = GetFrame(name);
+                            double ms = sw.Elapsed.TotalMilliseconds; mainMs += ms; worstMs = Math.Max(worstMs, ms);
+                            yield return null;
+                        }
+                        if (t == null) break;
+                        frames++;
+                    }
+                }
+            }
+            Debug.Log(string.Format("[DynamicPortraits] Preload ({0}): {1} NPC portrait(s), {2} frame(s) in {3:0.0} s; main-thread load time {4:0.0} ms (worst frame {5:0.0} ms).",
+                why, npcs, frames, total.Elapsed.TotalSeconds, mainMs, worstMs));
+            preloadRunning = false;
+        }
+
+        // The portrait an NPC will show: its NPC Flat Replacer record's FlatPortrait (else -1).
+        static int PortraitFor(StaticNPC npc)
+        {
+            if (portraitRecords == null || npc == null) return -1;
+            int archive = npc.Data.billboardArchiveIndex, record = npc.Data.billboardRecordIndex;
+            foreach (ClickRecord r in portraitRecords)
+                if (r.Portrait >= 0 && ((r.Archive == archive && r.Record == record) || (r.ReplaceArchive == archive && r.ReplaceRecord == record)))
+                    return r.Portrait;
+            return -1;
+        }
+        static List<ClickRecord> portraitRecords;
 
         List<Texture2D> ScanForFrames(string name) { return ScanForFrames(name, 0.0); }
 
@@ -1269,17 +1456,7 @@ var strategies = new List<string>();
                 string texName = $"{name}-{frameIndex}";
                 Texture2D tex = null;
                 
-                // PRIORITY FIX: Check Disk (Loose File) First
-                string path = Path.Combine(Application.streamingAssetsPath, "Textures", "CifRci", texName + ".png");
-                if (File.Exists(path)) 
-                {
-                    tex = LoadTexture(path);
-                }
-                // Check Mod System Second
-                else if (ModManager.Instance != null && ModManager.Instance.TryGetAsset<Texture2D>(texName, false, out Texture2D modTex))
-                {
-                    tex = modTex;
-                }
+                tex = GetFrame(texName);   // v1.5.0: cached (loose file first, then mods)
 
                 if (tex != null) { frames.Add(tex); frameIndex++; }
                 else break;
@@ -1287,17 +1464,8 @@ var strategies = new List<string>();
             
             if (frames.Count == 0)
             {
-                 string texName = name;
-                 string path = Path.Combine(Application.streamingAssetsPath, "Textures", "CifRci", name + ".png");
-                 // PRIORITY FIX: Check Disk First
-                 if (File.Exists(path)) 
-                 {
-                    frames.Add(LoadTexture(path));
-                 }
-                 else if (ModManager.Instance != null && ModManager.Instance.TryGetAsset<Texture2D>(texName, false, out Texture2D modTex))
-                 {
-                     frames.Add(modTex);
-                 }
+                 Texture2D single = GetFrame(name);
+                 if (single != null) frames.Add(single);
             }
             return frames;
         }
@@ -1398,10 +1566,11 @@ var strategies = new List<string>();
 
         string DetermineCif(int recordId)
         {
+            string found;
+            if (cifByRecord.TryGetValue(recordId, out found)) return found;
             foreach (string cif in PortraitCifCandidates)
-            {
-                if (TextureReplacement.TryImportCifRci(cif, recordId, 0, true, out Texture2D tex)) return cif;
-            }
+                if (GetFrame(cif + "_" + recordId + "-0") != null) { cifByRecord[recordId] = cif; return cif; }
+            cifByRecord[recordId] = null;
             return null;
         }
 
