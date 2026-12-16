@@ -237,7 +237,10 @@ void Update()
             if (currentTalkWindow != null)
             {
                 var ui = DaggerfallUI.UIManager;
-                if (ui == null || ui.TopWindow != currentTalkWindow)
+                // v1.4.1: a window pushed over the conversation (quest offer, message box, shop) does not end it.
+                // Only a talk window that has left the window stack is closed; before, a covering window reset
+                // Lower/Upper (incl. SetLower), the mood and the click, so the portrait jumped when it came back.
+                if (ui == null || !ui.ContainsWindow(currentTalkWindow))
                 {
                     CleanupWindow(currentTalkWindow);
 
@@ -547,6 +550,9 @@ void Update()
             // (the mouse is somewhere on the UI by then), keep the result from the start of the conversation.
             if (DaggerfallUI.Instance != null && DaggerfallUI.UIManager.TopWindow is DaggerfallTalkWindow && Time.frameCount > lastFrameWithoutTalk + 2)
                 return;
+            // v1.4.1: same conversation still open under another window (quest offer etc.): keep the first click.
+            if (currentTalkWindow != null && DaggerfallUI.Instance != null && DaggerfallUI.UIManager.ContainsWindow(currentTalkWindow))
+                return;
             HasClick = false;
             ClickLower = null;
             HasLowerSquare = false;
@@ -820,13 +826,16 @@ void Update()
 
                 // --- PORTRAIT LOGIC ---
                 // 1. Try Specific Reaction
-                overridePortraitFrames = ScanForFrames(ConstructName(cif, currentRecordId, modeTag, currentMood, "", resultTag));
+                var loadWatch = System.Diagnostics.Stopwatch.StartNew();
+                overridePortraitFrames = ScanForFrames(ConstructName(cif, currentRecordId, modeTag, currentMood, "", resultTag), SliceBudgetMs);
 
                 // 2. Fallback to Target State
                 if (overridePortraitFrames.Count == 0)
                 {
-                    overridePortraitFrames = ScanForFrames(ConstructName(cif, currentRecordId, modeTag, targetMood, "", ""));
+                    overridePortraitFrames = ScanForFrames(ConstructName(cif, currentRecordId, modeTag, targetMood, "", ""), SliceBudgetMs);
                 }
+                Debug.Log(string.Format("[DynamicPortraits] Reaction {0}: {1} frame(s) ready in {2:0.0} ms{3}.", resultTag.TrimStart('_'),
+                    overridePortraitFrames.Count, loadWatch.Elapsed.TotalMilliseconds, slicing ? ", rest loading over the next frames" : ""));
 
                 // --- INSERT THIS: CALCULATE VISUAL DURATION ---
                 if (overridePortraitFrames != null)
@@ -1219,13 +1228,36 @@ var strategies = new List<string>();
             }
         }
 
-        List<Texture2D> ScanForFrames(string name)
+        // v1.4.1: reaction frames load within a time budget per frame; the rest arrive over the next frames
+        // (appended to the same list, reaction timer extended), so a long loop no longer freezes the game.
+        const double SliceBudgetMs = 6.0;
+        bool slicing;
+
+        Texture2D LoadFrameByName(string texName)
         {
+            string path = Path.Combine(Application.streamingAssetsPath, "Textures", "CifRci", texName + ".png");
+            if (File.Exists(path)) return LoadTexture(path);
+            if (ModManager.Instance != null && ModManager.Instance.TryGetAsset<Texture2D>(texName, false, out Texture2D modTex)) return modTex;
+            return null;
+        }
+
+        List<Texture2D> ScanForFrames(string name) { return ScanForFrames(name, 0.0); }
+
+        List<Texture2D> ScanForFrames(string name, double budgetMs)
+        {
+            slicing = false;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             var frames = new List<Texture2D>();
             int frameIndex = 0;
             
             while (true)
             {
+                if (budgetMs > 0.0 && frames.Count > 0 && sw.Elapsed.TotalMilliseconds > budgetMs)
+                {
+                    slicing = true;
+                    StartCoroutine(ContinueFrames(name, frames, frameIndex, budgetMs));
+                    return frames;
+                }
                 string texName = $"{name}-{frameIndex}";
                 Texture2D tex = null;
                 
@@ -1260,6 +1292,36 @@ var strategies = new List<string>();
                  }
             }
             return frames;
+        }
+
+        IEnumerator ContinueFrames(string name, List<Texture2D> frames, int frameIndex, double budgetMs)
+        {
+            var sw = new System.Diagnostics.Stopwatch();
+            int added = 0;
+            while (true)
+            {
+                yield return null;
+                sw.Reset(); sw.Start();
+                while (sw.Elapsed.TotalMilliseconds < budgetMs)
+                {
+                    if (!ReferenceEquals(frames, overridePortraitFrames) || overrideTimer <= 0f)
+                    {
+                        Debug.Log("[DynamicPortraits] Reaction frames for '" + name + "': reaction ended, stopped at frame " + frameIndex + ".");
+                        yield break;   // reaction replaced or over; its list was already cleaned up
+                    }
+                    Texture2D tex = LoadFrameByName(name + "-" + frameIndex);
+                    if (tex == null)
+                    {
+                        Debug.Log("[DynamicPortraits] Reaction frames for '" + name + "': " + frames.Count + " total (" + added + " loaded in the background).");
+                        yield break;
+                    }
+                    frames.Add(tex);
+                    frameIndex++;
+                    added++;
+                    currentVisualDuration += FrameTime;
+                    overrideTimer = Mathf.Max(overrideTimer, (frames.Count - overrideFrameIndex) * FrameTime);
+                }
+            }
         }
 
         Texture2D LoadTexture(string path)
