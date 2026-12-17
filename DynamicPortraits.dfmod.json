@@ -1,6 +1,6 @@
 {
     "ModTitle": "Dynamic Portraits",
-    "ModVersion": "1.5.1",
+    "ModVersion": "1.6.3",
     "ModAuthor": "MasterRoshiHehe",
     "ContactInfo": "https://discord.gg/5qRDf9YyT7",
     "DFUnity_Version": "1.1.1",
@@ -10,5 +10,12 @@
         "Assets/Game/Mods/DynamicPortraits/DynamicPortraits.dll.bytes",
         "Assets/Game/Mods/DynamicPortraits/DynamicPortraits.dfmod.json",
         "Assets/Game/Mods/DynamicPortraits/modsettings.json"
+    ],
+    "Dependencies": [
+        {
+            "Name": "daggerfall.harmony",
+            "IsOptional": true,
+            "IsPeer": false
+        }
     ]
 }

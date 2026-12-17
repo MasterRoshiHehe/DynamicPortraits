@@ -138,8 +138,8 @@ namespace DynamicPortraits
                 Debug.LogWarning("[DynamicPortraits] Settings not loaded, using defaults: " + e.Message);
             }
 
-            // Use the manual loader instead of HarmonyLib directly
-            HarmonyLoader.ApplyPatches();
+            // v1.6.3: patched from Update after Daggerfall.Harmony's start-up wipe (see HarmonyLoader.NotBeforeFrame).
+            HarmonyLoader.NotBeforeFrame = Time.frameCount + 2;
 
             mod.IsReady = true;
             Debug.Log("[DynamicPortraits] Initialized (Standalone Mode), version " + (mod != null ? mod.ModInfo.ModVersion : "?") + ".");
@@ -571,17 +571,23 @@ void Update()
             // The click belongs to the activation. If the portrait is set again later in the same conversation
             // (the mouse is somewhere on the UI by then), keep the result from the start of the conversation.
             if (DaggerfallUI.Instance != null && DaggerfallUI.UIManager.TopWindow is DaggerfallTalkWindow && Time.frameCount > lastFrameWithoutTalk + 2)
+            {
+                Debug.Log("[DynamicPortraits] Click area: portrait set " + (Time.frameCount - lastFrameWithoutTalk) + " frames after the talk window opened; keeping the earlier click (" + (ClickLower.HasValue ? (ClickLower.Value ? "Lower" : "Upper") : "none") + ").");
                 return;
+            }
             // v1.4.1: same conversation still open under another window (quest offer etc.): keep the first click.
             if (currentTalkWindow != null && DaggerfallUI.Instance != null && DaggerfallUI.UIManager.ContainsWindow(currentTalkWindow))
+            {
+                Debug.Log("[DynamicPortraits] Click area: same conversation still open; keeping the earlier click.");
                 return;
+            }
             HasClick = false;
             ClickLower = null;
             HasLowerSquare = false;
             try
             {
                 Camera cam = GameManager.Instance.MainCamera;
-                if (cam == null) return;
+                if (cam == null) { Debug.Log("[DynamicPortraits] Click area: no main camera."); return; }
                 Ray ray = ActivationRay(cam);
                 StaticNPC npc = null;
                 RaycastHit hit;
@@ -589,16 +595,16 @@ void Update()
                     npc = hit.transform.GetComponentInParent<StaticNPC>() ?? hit.transform.GetComponentInChildren<StaticNPC>();
                 if (npc == null && TalkManager.Instance != null && TalkManager.Instance.CurrentNPCType == TalkManager.NPCType.Static)
                     npc = TalkManager.Instance.StaticNPC;
-                if (npc == null) return;
+                if (npc == null) { Debug.Log("[DynamicPortraits] Click area: no static NPC under the click (mobile NPC?)."); return; }
 
                 Renderer rend = null;
                 foreach (Renderer r in npc.GetComponentsInChildren<Renderer>(true))
                     if (r is MeshRenderer) { rend = r; break; }
-                if (rend == null) return;
+                if (rend == null) { Debug.Log("[DynamicPortraits] Click area: NPC has no MeshRenderer."); return; }
                 Bounds b = rend.bounds;
                 float w = Mathf.Sqrt(b.size.x * b.size.x + b.size.z * b.size.z);
                 float h = b.size.y;
-                if (w < 0.01f || h < 0.01f) return;
+                if (w < 0.01f || h < 0.01f) { Debug.Log("[DynamicPortraits] Click area: NPC sprite has no size."); return; }
 
                 Vector3 facing = -cam.transform.forward;
                 facing.y = 0f;
@@ -611,7 +617,7 @@ void Update()
                 right.Normalize();
                 Vector3 feet = new Vector3(b.center.x, b.min.y, b.center.z);
                 float enter;
-                if (!new Plane(facing, feet).Raycast(ray, out enter)) return;
+                if (!new Plane(facing, feet).Raycast(ray, out enter)) { Debug.Log("[DynamicPortraits] Click area: click ray misses the sprite plane."); return; }
                 Vector3 p = ray.GetPoint(enter);
                 ClickU = Vector3.Dot(p - feet, right) / w + 0.5f;
                 ClickV = 1f - (p.y - feet.y) / h;
@@ -1290,6 +1296,16 @@ var strategies = new List<string>();
             if (t.name == CustomTexTag) { t.name = CachedTexTag; ownedCache.Add(t); }   // ours: never destroyed by CleanupTextures
             t.filterMode = FilterMode.Point;
             frameCache[texName] = t;
+            frameNames[t] = texName;
+        }
+
+        // v1.6.0 API (Conversation Mode lip sync): the file name (without .png) of a frame Dynamic Portraits shows,
+        // e.g. "TFAC00I0.RCI_6903600_Low_Hap-3", or null for a texture DP did not load.
+        static readonly Dictionary<Texture, string> frameNames = new Dictionary<Texture, string>();
+        public static string FrameName(Texture tex)
+        {
+            string n;
+            return tex != null && frameNames.TryGetValue(tex, out n) ? n : null;
         }
 
         Texture2D LoadFrameRaw(string texName)
@@ -1308,6 +1324,7 @@ var strategies = new List<string>();
             foreach (Texture2D t in ownedCache) if (t != null) Destroy(t);
             ownedCache.Clear();
             frameCache.Clear();
+            frameNames.Clear();
         }
 
         float preloadAt = -1f;
@@ -1475,7 +1492,7 @@ var strategies = new List<string>();
             var frames = new List<Texture2D>();
             int frameIndex = 0;
             
-            while (true)
+            while (frameIndex < 512)   // v1.6.1: hard cap, never spin forever on a bad frame source
             {
                 if (budgetMs > 0.0 && frames.Count > 0 && sw.Elapsed.TotalMilliseconds > budgetMs)
                 {
@@ -1504,11 +1521,11 @@ var strategies = new List<string>();
         {
             var sw = new System.Diagnostics.Stopwatch();
             int added = 0;
-            while (true)
+            while (frameIndex < 512)
             {
                 yield return null;
                 sw.Reset(); sw.Start();
-                while (sw.Elapsed.TotalMilliseconds < budgetMs)
+                while (sw.Elapsed.TotalMilliseconds < budgetMs && frameIndex < 512)
                 {
                     if (!ReferenceEquals(frames, overridePortraitFrames) || overrideTimer <= 0f)
                     {
@@ -1561,7 +1578,8 @@ var strategies = new List<string>();
                 StaticNPC npc = TalkManager.Instance.StaticNPC;
                 int currentFactionID = npc.Data.factionID;
 
-                while (currentFactionID != 0)
+                // v1.6.1: guarded (a mod faction whose parent chain loops would hang the game here)
+                for (int guard = 0; currentFactionID != 0 && guard < 32; guard++)
                 {
                     FactionFile.FactionData currentData = GetFactionDataSafely(currentFactionID);
                     if (currentData.id == 0) break; 
@@ -1672,17 +1690,51 @@ var strategies = new List<string>();
         public static float NextTry;
         static bool missingLogged;
 
+
+        // v0.32.4 / DP 1.6.1: a Harmony provider mod (Daggerfall.Harmony) is installed: wait for ITS library and never
+        // load a second 0Harmony.dll from disk. Two copies break mods that require exactly one shared library
+        // (Sprite Sound Framework - Reverberated: "Expected one 0Harmony 2.4.2.0 shared with Daggerfall.Harmony").
+        static bool HarmonyProviderModEnabled()
+        {
+            try
+            {
+                var mm = DaggerfallWorkshop.Game.Utility.ModSupport.ModManager.Instance;
+                if (mm == null) return false;
+                foreach (var m in mm.GetAllMods())
+                {
+                    if (m == null || !m.Enabled) continue;
+                    string n = ((m.Title ?? "") + "|" + (m.FileName ?? "")).ToLowerInvariant();
+                    if (n.Contains("harmony") && !n.Contains("conversation") && !n.Contains("portrait")) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        // v1.6.3: Daggerfall.Harmony's SubModule.Start() calls UnpatchAll(null), which removes EVERY mod's patches.
+        // Its GameObject is made in the same Start-stage init as ours, so its Start() runs on the next frame.
+        // We patch from Update a couple of frames after our init, i.e. after that wipe. No checks run afterwards.
+        public static int NotBeforeFrame = int.MaxValue;
+
+        static bool providerWaitLogged;
+
         public static void ApplyPatches()
         {
             try
             {
                 if (Patched) return;
+                if (Time.frameCount < NotBeforeFrame) return;
                 NextTry = Time.realtimeSinceStartup + 3f;
                 // 1. Harmony: use the one another mod already loaded (e.g. a Harmony provider mod), else the DLL on disk.
                 Assembly harmonyAssembly = null;
                 foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
                 {
                     try { if (asm.GetType("HarmonyLib.Harmony", false) != null) { harmonyAssembly = asm; break; } } catch { }
+                }
+                if (harmonyAssembly == null && HarmonyProviderModEnabled())
+                {
+                    if (!providerWaitLogged) { providerWaitLogged = true; Debug.Log("[DynamicPortraits] Harmony provider mod enabled; waiting for its library (no second 0Harmony.dll)."); }
+                    return;
                 }
                 if (harmonyAssembly == null)
                 {

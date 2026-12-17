@@ -1,0 +1,49 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check the tag matches the manifest version
+        run: |
+          python - <<'PY'
+          import json, os, sys
+          tag = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          ver = json.load(open("DynamicPortraits.dfmod.json"))["ModVersion"]
+          if tag != ver:
+              sys.exit("Tag %s does not match ModVersion %s" % (tag, ver))
+          PY
+
+      - name: Get the packer (DFU-Weeberfall-Dev-Tool)
+        uses: actions/checkout@v4
+        with:
+          repository: MasterRoshiHehe/DFU-Weeberfall-Dev-Tool
+          path: packer
+
+      - name: Pack .dfmod
+        run: |
+          pip install UnityPy numpy pillow
+          python tools/build_dfmod.py --packer packer/dfmod_pack.py --version "${GITHUB_REF_NAME#v}"
+          mkdir -p release
+          cp "dist/StandaloneWindows/dynamic portraits.dfmod" "release/dynamic portraits.dfmod"
+          cp "dist/StandaloneOSX/dynamic portraits.dfmod" "release/dynamic portraits (osx).dfmod"
+          cp "dist/StandaloneLinux64/dynamic portraits.dfmod" "release/dynamic portraits (linux).dfmod"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true
