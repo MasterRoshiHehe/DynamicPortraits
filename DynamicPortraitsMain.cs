@@ -239,6 +239,7 @@ void Update()
             }
 
             TickMoodExpiry();
+            TickLook();   // v1.7.0
 
             if (hasPendingRequest && activeAnimation == null && activeLoadCoroutine == null) 
                 InitializeWindowContent();
@@ -345,6 +346,7 @@ void Update()
                 return;
             }
             CleanupWindow(talkWindow);
+            if (recordId != currentRecordId || talkWindow != currentTalkWindow) ResetLookView();   // v1.7.0
             currentRecordIdForClick = recordId;
             CheckLowerModeConditions();
             
@@ -413,6 +415,11 @@ void Update()
         {
             try { ShiftFromDialogue = settings.GetBool("Mood", "ShiftFromDialogue"); } catch { }
             try { AllowExternalMood = settings.GetBool("Mood", "AllowExternal"); } catch { }
+            try { LookOn = settings.GetBool("Look", "PortraitLook"); } catch { }
+            try { LookZoomMax = settings.GetFloat("Look", "LookZoomMax"); } catch { }
+            try { LookZoomSwitch = settings.GetBool("Look", "LookZoomSwitch"); } catch { }
+            try { FlickSpeed = settings.GetFloat("Look", "FlickSpeed"); } catch { }
+            try { FlickDistance = settings.GetFloat("Look", "FlickDistance"); } catch { }
             Debug.Log("[DynamicPortraits] Mood settings: ShiftFromDialogue=" + ShiftFromDialogue + ", AllowExternal=" + AllowExternalMood);
         }
 
@@ -561,7 +568,7 @@ void Update()
 
         int currentRecordIdForClick = -1;
 
-        class ClickRecord { public int Archive = -1, Record = -1, ReplaceArchive = -1, ReplaceRecord = -1, Portrait = -1; public bool HasLower; public float X, Y, Size; }
+        class ClickRecord { public int Archive = -1, Record = -1, ReplaceArchive = -1, ReplaceRecord = -1, Portrait = -1; public bool HasLower, HasUpper; public float X, Y, Size, UX, UY, USize; }
         static List<ClickRecord> clickRecords;
 
         int lastFrameWithoutTalk;
@@ -584,6 +591,7 @@ void Update()
             HasClick = false;
             ClickLower = null;
             HasLowerSquare = false;
+            lookRec = null;
             try
             {
                 Camera cam = GameManager.Instance.MainCamera;
@@ -625,6 +633,7 @@ void Update()
                 HasClick = true;
 
                 ClickRecord rec = FindClickRecord(npc, portraitId);
+                lookRec = rec;
                 if (rec != null && rec.HasLower)
                 {
                     HasLowerSquare = true;
@@ -753,6 +762,14 @@ void Update()
                     X = JsonFloat(ld, "X", 0.5f), Y = JsonFloat(ld, "Y", 0.5f), Size = JsonFloat(ld, "Size", 0f),
                 };
                 rec.HasLower = rec.Size > 0.0001f;
+                // v1.7.0: the Upper spot too (flick direction and the zoom switch of the portrait look)
+                fsData upper;
+                if (focus.AsDictionary.TryGetValue("Upper", out upper) && upper != null && upper.IsDictionary)
+                {
+                    var ud = upper.AsDictionary;
+                    rec.UX = JsonFloat(ud, "X", 0.5f); rec.UY = JsonFloat(ud, "Y", 0.5f); rec.USize = JsonFloat(ud, "Size", 0f);
+                    rec.HasUpper = rec.USize > 0.0001f;
+                }
                 if (rec.HasLower) clickRecords.Add(rec);
             }
         }
@@ -1670,6 +1687,235 @@ var strategies = new List<string>();
             }
             Scan(root);
             return best;
+        }
+
+        // =====================================================================================================
+        // PORTRAIT LOOK (v1.7.0, standalone; Conversation Mode has its own on its in-world portrait and this one
+        // stays off while Conversation Mode is enabled, so the two never handle the same mouse).
+        //   - Mouse wheel over the portrait zooms at the cursor, click-drag pans.
+        //   - A fast flick switches Upper/Lower along the line from the Upper spot to the Lower spot set in the editor
+        //     (vertical without spots): towards Lower = Lower portrait, the other way = Upper. Real Lower art only,
+        //     never children (faction 514).
+        //   - Where the spots overlap, zooming into that part of the Upper portrait cuts to the Lower one at the same
+        //     view; wheel out at fit on Lower cuts back.
+        // Settings: Look > PortraitLook, LookZoomMax, LookZoomSwitch, FlickSpeed, FlickDistance.
+        // =====================================================================================================
+        public static bool LookOn = true, LookZoomSwitch = true;
+        public static float LookZoomMax = 4f, FlickSpeed = 2f, FlickDistance = 0.12f;
+        const float FlickMaxTime = 0.35f, SwitchMinZoom = 1.3f, SwitchCover = 0.85f;
+        ClickRecord lookRec;
+        float lookZ = 1f, lookCx = 0.5f, lookCy = 0.5f;   // zoom and the view centre in portrait UV (v top-down)
+        bool lookDrag;
+        Vector2 dragStart, dragLast;
+        float dragStartAt, dragCx0, dragCy0;
+        LookView lookView;
+        Panel lookPanel;
+        DaggerfallTalkWindow lookWindow;
+        bool? cmEnabled;
+
+        bool ConversationModeEnabled()
+        {
+            if (!cmEnabled.HasValue)
+            {
+                try
+                {
+                    Mod cm = ModManager.Instance != null ? ModManager.Instance.GetMod("Conversation Mode") : null;
+                    cmEnabled = cm != null && cm.Enabled;
+                }
+                catch { cmEnabled = false; }
+                if (cmEnabled.Value) Debug.Log("[DynamicPortraits] Portrait look: Conversation Mode is enabled, it handles the look.");
+            }
+            return cmEnabled.Value;
+        }
+
+        class LookView : BaseScreenComponent
+        {
+            public Panel Source;
+            public DynamicPortraitsMain Owner;
+            public override void Draw()
+            {
+                base.Draw();
+                if (Source == null || Owner == null) return;
+                float z = Mathf.Max(1f, Owner.lookZ);
+                Rect uv = new Rect(Owner.lookCx - 0.5f / z, 1f - Owner.lookCy - 0.5f / z, 1f / z, 1f / z);
+                Rect r = Rectangle;
+                if (Source.BackgroundTexture != null)
+                    DaggerfallUI.DrawTextureWithTexCoords(r, Source.BackgroundTexture, uv);
+                Panel ov = Owner.activeOverlayPanel;
+                if (ov != null && ov.BackgroundTexture != null)
+                    DaggerfallUI.DrawTextureWithTexCoords(r, ov.BackgroundTexture, uv);
+            }
+        }
+
+        void ResetLookView()
+        {
+            lookZ = 1f; lookCx = lookCy = 0.5f; lookDrag = false;
+        }
+
+        void DetachLook()
+        {
+            if (lookPanel != null) lookPanel.Enabled = true;
+            if (lookView != null && lookView.Parent is Panel) ((Panel)lookView.Parent).Components.Remove(lookView);
+            lookView = null; lookPanel = null; lookWindow = null;
+            ResetLookView();
+        }
+
+        void TickLook()
+        {
+            var ui = DaggerfallUI.UIManager;
+            DaggerfallTalkWindow top = ui != null ? ui.TopWindow as DaggerfallTalkWindow : null;
+            Panel src = activeAnimation != null ? activeAnimation.panel : null;
+            if (!LookOn || top == null || top != currentTalkWindow || src == null || !(src.Parent is Panel) || ConversationModeEnabled())
+            {
+                if (lookWindow != null && (currentTalkWindow == null || lookWindow != currentTalkWindow)) DetachLook();
+                else if (lookPanel != null && lookZ <= 1.0001f) lookPanel.Enabled = true;
+                return;
+            }
+            if (lookWindow != currentTalkWindow || lookPanel != src)
+            {
+                DetachLook();
+                lookWindow = currentTalkWindow;
+                lookPanel = src;
+                lookView = new LookView { Source = src, Owner = this };
+                ((Panel)src.Parent).Components.Add(lookView);
+            }
+            lookView.Position = src.Position;
+            lookView.Size = src.Size;
+            lookView.HorizontalAlignment = src.HorizontalAlignment;
+            lookView.VerticalAlignment = src.VerticalAlignment;
+
+            Rect r;
+            try { r = src.Rectangle; } catch { return; }
+            if (r.width < 2f || r.height < 2f) return;
+            Vector2 m = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);   // GUI space, y down
+            bool hover = r.Contains(m);
+            float now = Time.unscaledTime;
+
+            float wheel = Input.mouseScrollDelta.y;
+            if (hover && Mathf.Abs(wheel) > 0.01f)
+            {
+                if (wheel < 0f && lookZ <= 1.0001f && isLowerMode && TryLookSwitch(false)) wheel = 0f;
+                if (Mathf.Abs(wheel) > 0.01f)
+                {
+                    float mx = (m.x - r.x) / r.width - 0.5f, my = (m.y - r.y) / r.height - 0.5f;
+                    float cu = lookCx + mx / lookZ, cv = lookCy + my / lookZ;
+                    float zn = Mathf.Clamp(lookZ * Mathf.Pow(1.15f, wheel), 1f, Mathf.Max(1f, LookZoomMax));
+                    lookZ = zn;
+                    lookCx = cu - mx / zn; lookCy = cv - my / zn;
+                    ClampLookView();
+                    if (wheel > 0f && !isLowerMode) TryLookSwitch(true);
+                }
+            }
+
+            if (!lookDrag && hover && Input.GetMouseButtonDown(0))
+            {
+                lookDrag = true;
+                dragStart = dragLast = m;
+                dragStartAt = now;
+                dragCx0 = lookCx; dragCy0 = lookCy;
+            }
+            if (lookDrag)
+            {
+                Vector2 d = m - dragLast;
+                dragLast = m;
+                if (d.sqrMagnitude > 0.01f)
+                {
+                    lookCx -= d.x / r.width / lookZ;
+                    lookCy -= d.y / r.height / lookZ;
+                    ClampLookView();
+                }
+                if (!Input.GetMouseButton(0))
+                {
+                    lookDrag = false;
+                    Vector2 travel = m - dragStart;
+                    travel.y = -travel.y;   // screen y up, like the flick direction
+                    float h = Mathf.Max(1f, Screen.height);
+                    float dt = Mathf.Max(0.001f, now - dragStartAt);
+                    float dist = travel.magnitude / h;
+                    Vector2 dir = FlickDir();
+                    float along = travel.magnitude > 0.5f ? Vector2.Dot(travel.normalized, dir) : 0f;
+                    if (dt <= FlickMaxTime && dist >= FlickDistance && dist / dt >= FlickSpeed && Mathf.Abs(along) >= 0.75f)
+                    {
+                        lookCx = dragCx0; lookCy = dragCy0;   // a flick is not a pan
+                        LookFlick(along > 0f);
+                    }
+                }
+            }
+
+            bool zoomed = lookZ > 1.0001f;
+            src.Enabled = !zoomed;
+            lookView.Enabled = zoomed;
+        }
+
+        void ClampLookView()
+        {
+            float h = 0.5f / Mathf.Max(1f, lookZ);
+            lookCx = Mathf.Clamp(lookCx, h, 1f - h);
+            lookCy = Mathf.Clamp(lookCy, h, 1f - h);
+        }
+
+        Vector2 FlickDir()
+        {
+            ClickRecord rec = lookRec;
+            if (rec != null && rec.HasUpper && rec.HasLower && ClickHW > 0.001f)
+            {
+                Vector2 d = new Vector2((rec.X - rec.UX) / ClickHW, -(rec.Y - rec.UY));
+                if (d.sqrMagnitude > 1e-6f) return d.normalized;
+            }
+            return new Vector2(0f, -1f);
+        }
+
+        bool LowerAllowed()
+        {
+            try
+            {
+                TalkManager tm = TalkManager.Instance;
+                if (tm != null && tm.CurrentNPCType == TalkManager.NPCType.Static && tm.StaticNPC != null && tm.StaticNPC.Data.factionID == 514)
+                    return false;   // children never get the Lower portrait
+            }
+            catch { }
+            foreach (string cif in PortraitCifCandidates)
+                if (TryLoadSingleFrame(cif, currentRecordId, Tag_Low, 0) != null) return true;
+            return false;
+        }
+
+        void LookFlick(bool toLower)
+        {
+            if (toLower == isLowerMode) return;
+            if (toLower && !LowerAllowed()) { Debug.Log("[DynamicPortraits] Portrait look: flick down ignored (no Lower art)."); return; }
+            Debug.Log("[DynamicPortraits] Portrait look: flick to the " + (toLower ? "Lower" : "Upper") + " portrait.");
+            ResetLookView();
+            SetLower(toLower);
+        }
+
+        // Spot squares in sprite fractions (X across, Y down); a spot is Size sprite-heights tall.
+        Rect SpotRect(float x, float y, float size)
+        {
+            float w = size * ClickHW;
+            return Rect.MinMaxRect(x - w * 0.5f, y - size * 0.5f, x + w * 0.5f, y + size * 0.5f);
+        }
+
+        bool TryLookSwitch(bool toLower)
+        {
+            ClickRecord rec = lookRec;
+            if (!LookZoomSwitch || rec == null || !rec.HasUpper || !rec.HasLower || ClickHW <= 0.001f) return false;
+            if (toLower && (lookZ < SwitchMinZoom || !LowerAllowed())) return false;
+            Rect from = toLower ? SpotRect(rec.UX, rec.UY, rec.USize) : SpotRect(rec.X, rec.Y, rec.Size);
+            Rect to = toLower ? SpotRect(rec.X, rec.Y, rec.Size) : SpotRect(rec.UX, rec.UY, rec.USize);
+            float hz = 0.5f / lookZ;
+            Rect box = Rect.MinMaxRect(from.x + (lookCx - hz) * from.width, from.y + (lookCy - hz) * from.height,
+                                       from.x + (lookCx + hz) * from.width, from.y + (lookCy + hz) * from.height);
+            float w = Mathf.Min(box.xMax, to.xMax) - Mathf.Max(box.xMin, to.xMin);
+            float h = Mathf.Min(box.yMax, to.yMax) - Mathf.Max(box.yMin, to.yMin);
+            float cover = w > 0f && h > 0f && box.width > 0f && box.height > 0f ? w * h / (box.width * box.height) : 0f;
+            if (cover < SwitchCover) return false;
+            Debug.Log(string.Format("[DynamicPortraits] Portrait look: zoom switch to the {0} portrait (cover {1:0.00}).", toLower ? "Lower" : "Upper", cover));
+            SetLower(toLower);
+            lookZ = Mathf.Clamp(to.height / Mathf.Max(1e-4f, box.height), 1f, Mathf.Max(1f, LookZoomMax));
+            lookCx = (box.center.x - to.x) / to.width;
+            lookCy = (box.center.y - to.y) / to.height;
+            ClampLookView();
+            return true;
         }
 
         [Serializable] class FrameLoopConfig { public int[] loopFrames; }

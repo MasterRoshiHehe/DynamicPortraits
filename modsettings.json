@@ -22,6 +22,55 @@
           "Description": "Let other mods (Conversation Mode) set the mood and play reactions (greeting and refusal lines, quest accept/decline, tone)."
         }
       ]
+    },
+    {
+      "$version": "v1",
+      "Name": "Look",
+      "Description": "",
+      "IsAdvanced": false,
+      "Keys": [
+        {
+          "$version": "v1",
+          "$type": "DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings.ToggleKey",
+          "Value": true,
+          "Name": "PortraitLook",
+          "Description": "Look at the portrait yourself: mouse wheel over it zooms at the cursor, click-drag pans, a fast flick switches between the Upper and Lower portrait (along the line set in the editor). Off while Conversation Mode is enabled (it has its own)."
+        },
+        {
+          "$version": "v1",
+          "$type": "DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings.SliderFloatKey",
+          "Min": 1.0,
+          "Max": 8.0,
+          "Value": 4.0,
+          "Name": "LookZoomMax",
+          "Description": "How far the mouse wheel can zoom into the portrait (1 = no zoom)."
+        },
+        {
+          "$version": "v1",
+          "$type": "DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings.ToggleKey",
+          "Value": true,
+          "Name": "LookZoomSwitch",
+          "Description": "Where the Upper and Lower portraits cover the same part of the NPC, zooming into that part of the Upper portrait switches to the Lower one at the same view; zooming back out switches back."
+        },
+        {
+          "$version": "v1",
+          "$type": "DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings.SliderFloatKey",
+          "Min": 0.5,
+          "Max": 6.0,
+          "Value": 2.0,
+          "Name": "FlickSpeed",
+          "Description": "How fast a flick must be to switch Upper/Lower, in screen heights per second. Slow drags only pan."
+        },
+        {
+          "$version": "v1",
+          "$type": "DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings.SliderFloatKey",
+          "Min": 0.03,
+          "Max": 0.5,
+          "Value": 0.12,
+          "Name": "FlickDistance",
+          "Description": "How far a flick must travel to switch Upper/Lower, as a share of the screen height."
+        }
+      ]
     }
   ]
 }
