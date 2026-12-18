@@ -1837,7 +1837,7 @@ var strategies = new List<string>();
                     if (dt <= FlickMaxTime && dist >= FlickDistance && dist / dt >= FlickSpeed && Mathf.Abs(along) >= 0.75f)
                     {
                         lookCx = dragCx0; lookCy = dragCy0;   // a flick is not a pan
-                        LookFlick(along > 0f);
+                        LookFlick(along < 0f);   // v1.7.1 (user): flipped
                     }
                 }
             }
