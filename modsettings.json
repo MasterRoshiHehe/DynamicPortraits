@@ -81,7 +81,7 @@
         {
           "$version": "v1",
           "$type": "DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings.ToggleKey",
-          "Value": false,
+          "Value": true,
           "Name": "OwnLogFile",
           "Description": "Own log file: while on, Dynamic Portraits' log lines go to DP-log.txt (next to Player.log) instead of Player.log; warnings and errors stay in both. Can be turned on and off while playing. The last session is kept as DP-log-prev.txt."
         }

@@ -2450,7 +2450,7 @@ var strategies = new List<string>();
 // Own log file (DP 1.8.0 / CM v0.77.0, user 2026-12-20: "Own log file: it writes to its own file that can be turned on and off
 // live, without touching Player.log."; idea from Sprite Sound Framework - Reverberated's SpriteSoundLog).
 //
-// Setting Options > OwnLogFile (OFF by default, like the tester log: testers' Player.log files keep DP's lines
+// Setting Options > OwnLogFile (ON by default since 1.8.1, user 2026-12-20; was OFF in 1.8.0; testers' Player.log files keep DP's lines
 // unless they turn it on). While on, every Unity log line that starts with "[DynamicPortraits]" (DP's normal
 // lines, tester log lines, freeze-watch lines) goes to DP-log.txt instead of Player.log. Warnings, errors and
 // exceptions go to BOTH files, so a tester's Player.log still shows anything that went wrong.
