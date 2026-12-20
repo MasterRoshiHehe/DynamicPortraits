@@ -153,6 +153,7 @@ void Update()
             HarmonyLoader.Guard.Tick();   // 1.8.0: our patches still in place?
             if (DaggerfallUI.Instance == null || !(DaggerfallUI.UIManager.TopWindow is DaggerfallTalkWindow))
                 lastFrameWithoutTalk = Time.frameCount;
+            TickCensor();
             TickPreload();
             // v1.4.2: read the click areas (all NPCFR JSONs) once in the game, not on the first conversation.
             if (clickRecords == null && Time.realtimeSinceStartup > 10f && GameManager.Instance != null && GameManager.Instance.IsPlayingGame()
@@ -575,6 +576,7 @@ void Update()
 
         class ClickRecord { public int Archive = -1, Record = -1, ReplaceArchive = -1, ReplaceRecord = -1, Portrait = -1; public bool HasLower, HasUpper; public float X, Y, Size, UX, UY, USize; }
         static List<ClickRecord> clickRecords;
+        static List<ClickRecord> clickRecordsCen = new List<ClickRecord>();   // 1.9.0: "PortraitFocusCen" (Weeberfall censored portraits)
 
         int lastFrameWithoutTalk;
 
@@ -684,12 +686,16 @@ void Update()
         {
             if (clickRecords == null)
                 LoadClickRecords();
-            if (clickRecords.Count == 0 || npc == null)
+            if (npc == null)
+                return null;
+            // 1.9.0: a censored portrait uses only its own "PortraitFocusCen" squares (the normal ones don't fit it)
+            List<ClickRecord> list = CensorBridge.IsCensoredPortrait(portrait) ? clickRecordsCen : clickRecords;
+            if (list.Count == 0)
                 return null;
             int archive = npc.Data.billboardArchiveIndex;
             int record = npc.Data.billboardRecordIndex;
             ClickRecord byTexture = null, byPortrait = null;
-            foreach (ClickRecord r in clickRecords)
+            foreach (ClickRecord r in list)
             {
                 bool tex = (r.Archive == archive && r.Record == record) || (r.ReplaceArchive == archive && r.ReplaceRecord == record);
                 bool por = portrait >= 0 && r.Portrait == portrait;
@@ -704,6 +710,7 @@ void Update()
         static void LoadClickRecords()
         {
             clickRecords = new List<ClickRecord>();
+            clickRecordsCen = new List<ClickRecord>();
             portraitRecords = new List<ClickRecord>();
             try
             {
@@ -752,10 +759,20 @@ void Update()
                     Portrait = JsonInt(d, "FlatPortrait"),
                 };
                 if (pr.Portrait >= 0) portraitRecords.Add(pr);
+                ClickRecord cen = ParseFocus(d, "PortraitFocusCen");   // 1.9.0: spots of the censored portrait
+                if (cen != null && cen.HasLower) clickRecordsCen.Add(cen);
+                ClickRecord rec = ParseFocus(d, "PortraitFocus");
+                if (rec != null && rec.HasLower) clickRecords.Add(rec);
+            }
+        }
+
+        static ClickRecord ParseFocus(Dictionary<string, fsData> d, string key)
+        {
+            {
                 fsData focus;
-                if (!d.TryGetValue("PortraitFocus", out focus) || focus == null || !focus.IsDictionary) continue;
+                if (!d.TryGetValue(key, out focus) || focus == null || !focus.IsDictionary) return null;
                 fsData lower;
-                if (!focus.AsDictionary.TryGetValue("Lower", out lower) || lower == null || !lower.IsDictionary) continue;
+                if (!focus.AsDictionary.TryGetValue("Lower", out lower) || lower == null || !lower.IsDictionary) return null;
                 var ld = lower.AsDictionary;
                 var rec = new ClickRecord
                 {
@@ -775,7 +792,7 @@ void Update()
                     rec.UX = JsonFloat(ud, "X", 0.5f); rec.UY = JsonFloat(ud, "Y", 0.5f); rec.USize = JsonFloat(ud, "Size", 0f);
                     rec.HasUpper = rec.USize > 0.0001f;
                 }
-                if (rec.HasLower) clickRecords.Add(rec);
+                return rec;
             }
         }
 
@@ -1361,10 +1378,31 @@ var strategies = new List<string>();
 
         Texture2D LoadFrameRaw(string texName)
         {
+            texName = CensorBridge.Physical(texName);   // 1.9.0: Weeberfall censored look ("_Cen" file, or null = missing)
+            if (texName == null) return null;
             string path = Path.Combine(Application.streamingAssetsPath, "Textures", "CifRci", texName + ".png");
             if (File.Exists(path)) return LoadTexture(path);
             if (ModManager.Instance != null && ModManager.Instance.TryGetAsset<Texture2D>(texName, false, out Texture2D modTex)) return modTex;
             return null;
+        }
+
+        // 1.9.0: Weeberfall's Censored setting switched: every cached frame and miss belongs to the other look.
+        int censorGen = -1;
+        void TickCensor()
+        {
+            int g = CensorBridge.Generation;
+            if (g == censorGen) return;
+            if (censorGen < 0) { censorGen = g; return; }
+            if (currentTalkWindow != null) return;   // after the conversation
+            censorGen = g;
+            foreach (Texture2D t in ownedCache) if (t != null) Destroy(t);
+            ownedCache.Clear();
+            frameCache.Clear();
+            frameNames.Clear();
+            frameMiss.Clear();
+            cifByRecord.Clear();
+            Debug.Log("[DynamicPortraits] Weeberfall look switched (" + (CensorBridge.On ? "censored" : "uncensored") + "): portrait frames will load again.");
+            SchedulePreload("look switched");
         }
 
         // A new place: drop the old portraits (loose-file textures are ours to destroy; bundle assets belong to DFU's
@@ -1501,12 +1539,13 @@ var strategies = new List<string>();
                             string name = cif + "_" + entry.Value + suffix + "-" + f;
                             if (InCache(name)) { if (frameMiss.Contains(name)) break; continue; }
                             Mod owner;
-                            int src = FrameSource(name, out owner);
+                            string phys;
+                            int src = FrameSource(name, out owner, out phys);
                             if (src == 0) { frameMiss.Add(name); break; }
                             while (currentTalkWindow != null) yield return null;   // never compete with an open conversation
                             if (src == 2)
                             {
-                                requests.Add(new KeyValuePair<string, AssetBundleRequest>(name, owner.AssetBundle.LoadAssetAsync<Texture2D>(name)));
+                                requests.Add(new KeyValuePair<string, AssetBundleRequest>(name, owner.AssetBundle.LoadAssetAsync<Texture2D>(phys)));
                                 inFlight.Add(name);
                                 // v1.7.2 (audit): at most 8 bundle loads in flight; a talk opened meanwhile must never
                                 // load the same asset synchronously while it is still loading in the background.
@@ -1549,10 +1588,13 @@ var strategies = new List<string>();
         }
 
         // Where a frame lives without loading it: 1 loose PNG, 2 a mod bundle (owner), 0 nowhere found.
-        static int FrameSource(string name) { Mod m; return FrameSource(name, out m); }
-        static int FrameSource(string name, out Mod owner)
+        static int FrameSource(string name) { Mod m; string p; return FrameSource(name, out m, out p); }
+        // 1.9.0: phys = the file actually loaded (Weeberfall's censored "_Cen" name while censored), null when missing.
+        static int FrameSource(string name, out Mod owner, out string phys)
         {
             owner = null;
+            phys = name = CensorBridge.Physical(name);
+            if (name == null) return 0;
             if (File.Exists(Path.Combine(Application.streamingAssetsPath, "Textures", "CifRci", name + ".png"))) return 1;
             if (ModManager.Instance != null)
                 foreach (Mod m in ModManager.Instance.EnumerateModsReverse())
@@ -2588,6 +2630,66 @@ var strategies = new List<string>();
         {
             if (!Enabled) return "ok";
             return writer != null ? "ok" : "FAIL on but no file open";
+        }
+    }
+
+    // 1.9.0 (user 2026-12-20, SFW integration into Weeberfall DE): Weeberfall's censor script decides which file a
+    // portrait frame name loads while its Censored setting is on ("<name>_Cen-N", or missing: no censored Lower
+    // means no Lower). Found by reflection, so DP works the same without Weeberfall.
+    static class CensorBridge
+    {
+        static bool searched;
+        static Func<string, string> resolve;
+        static PropertyInfo onProp, genProp;
+        static float nextSearch;
+
+        static bool Find()
+        {
+            if (resolve != null) return true;
+            if (searched && Time.realtimeSinceStartup < nextSearch) return false;
+            searched = true;
+            nextSearch = Time.realtimeSinceStartup + 5f;
+            try
+            {
+                foreach (System.Reflection.Assembly a in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    Type t = null;
+                    try { t = a.GetType("WeeberfallCensor.Censor", false); } catch { }
+                    if (t == null) continue;
+                    MethodInfo m = t.GetMethod("Resolve", BindingFlags.Static | BindingFlags.Public, null, new[] { typeof(string) }, null);
+                    onProp = t.GetProperty("On", BindingFlags.Static | BindingFlags.Public);
+                    genProp = t.GetProperty("Generation", BindingFlags.Static | BindingFlags.Public);
+                    if (m == null || onProp == null || genProp == null) { Debug.LogWarning("[DynamicPortraits] Weeberfall censor script found, but not its Resolve/On/Generation; censored portraits off."); return false; }
+                    resolve = (Func<string, string>)Delegate.CreateDelegate(typeof(Func<string, string>), m);
+                    Debug.Log("[DynamicPortraits] Weeberfall censor script found: portraits follow its Censored setting.");
+                    return true;
+                }
+            }
+            catch (Exception e) { Debug.LogWarning("[DynamicPortraits] Weeberfall censor lookup failed: " + e.Message); }
+            return false;
+        }
+
+        public static bool On { get { try { return Find() && (bool)onProp.GetValue(null, null); } catch { return false; } } }
+        public static int Generation { get { try { return Find() ? (int)genProp.GetValue(null, null) : 0; } catch { return 0; } } }
+
+        // The file to load for a frame name; the same name when not censored, null = counts as missing.
+        public static string Physical(string name)
+        {
+            if (!On) return name;
+            try { return resolve(name); } catch { return name; }
+        }
+
+        // True while censored when this portrait has a censored set (any cif).
+        public static bool IsCensoredPortrait(int portrait)
+        {
+            if (portrait < 0 || !On) return false;
+            foreach (string cif in new[] { "TFAC00I0.RCI", "FACES.CIF", "CHLD00I0.RCI" })
+            {
+                string n = cif + "_" + portrait + "-0";
+                string r = Physical(n);
+                if (r != null && r != n) return true;
+            }
+            return false;
         }
     }
 }
