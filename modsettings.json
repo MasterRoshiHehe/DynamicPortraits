@@ -71,6 +71,21 @@
           "Description": "How far a flick must travel to switch Upper/Lower, as a share of the screen height."
         }
       ]
+    },
+    {
+      "$version": "v1",
+      "Name": "Options",
+      "Description": "",
+      "IsAdvanced": false,
+      "Keys": [
+        {
+          "$version": "v1",
+          "$type": "DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings.ToggleKey",
+          "Value": false,
+          "Name": "OwnLogFile",
+          "Description": "Own log file: while on, Dynamic Portraits' log lines go to DP-log.txt (next to Player.log) instead of Player.log; warnings and errors stay in both. Can be turned on and off while playing. The last session is kept as DP-log-prev.txt."
+        }
+      ]
     }
   ]
 }

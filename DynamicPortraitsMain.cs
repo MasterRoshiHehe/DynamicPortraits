@@ -150,6 +150,7 @@ void Update()
             float dt = Time.unscaledDeltaTime;
             if (!HarmonyLoader.Patched && Time.realtimeSinceStartup >= HarmonyLoader.NextTry)
                 HarmonyLoader.ApplyPatches();
+            HarmonyLoader.Guard.Tick();   // 1.8.0: our patches still in place?
             if (DaggerfallUI.Instance == null || !(DaggerfallUI.UIManager.TopWindow is DaggerfallTalkWindow))
                 lastFrameWithoutTalk = Time.frameCount;
             TickPreload();
@@ -241,7 +242,9 @@ void Update()
             TickMoodExpiry();
             TickLook();   // v1.7.0
 
-            if (hasPendingRequest && activeAnimation == null && activeLoadCoroutine == null) 
+            // v1.7.2 (audit): a refused NPC without Conversation Mode never gets its talk window pushed; don't load for it
+            if (hasPendingRequest && activeAnimation == null && activeLoadCoroutine == null
+                && currentTalkWindow != null && DaggerfallUI.UIManager != null && DaggerfallUI.UIManager.ContainsWindow(currentTalkWindow))
                 InitializeWindowContent();
 
             if (currentTalkWindow != null)
@@ -253,6 +256,7 @@ void Update()
                 if (ui == null || !ui.ContainsWindow(currentTalkWindow))
                 {
                     CleanupWindow(currentTalkWindow);
+                    loadGen++; audioGen++;   // 1.8.0: loads still running for this window stop
 
                     if (audioSource.isPlaying) audioSource.Stop();
 
@@ -420,6 +424,7 @@ void Update()
             try { LookZoomSwitch = settings.GetBool("Look", "LookZoomSwitch"); } catch { }
             try { FlickSpeed = settings.GetFloat("Look", "FlickSpeed"); } catch { }
             try { FlickDistance = settings.GetFloat("Look", "FlickDistance"); } catch { }
+            try { LogFile.SetEnabled(settings.GetBool("Options", "OwnLogFile")); } catch { }   // 1.8.0, live
             Debug.Log("[DynamicPortraits] Mood settings: ShiftFromDialogue=" + ShiftFromDialogue + ", AllowExternal=" + AllowExternalMood);
         }
 
@@ -987,6 +992,8 @@ void InitializeWindowContent()
             if (currentTalkWindow.NativePanel == null || FindPortraitPanel(currentTalkWindow.NativePanel) == null) 
                 return;
 
+            // v1.7.2 (audit): one line per talk, so a hang while the portrait loads shows up as the last DP line
+            Debug.Log("[DynamicPortraits] Talk portrait " + currentRecordId + ": loading (mood '" + GetMoodTag() + "', Lower " + isLowerMode + ", " + inFlight.Count + " preload request(s) in flight).");
             RefreshVisuals();
             
             string usedCif = DetermineCif(currentRecordId);
@@ -1036,7 +1043,7 @@ void InitializeWindowContent()
 
             // A. Try the "Ideal" specific visual first (Runs even if NO audio found)
             string idealVisualName = ConstructName(usedCif, currentRecordId, isLowerMode ? Tag_Low : "", mood, "", Tag_Grt);
-            greetingFrames = ScanForFrames(idealVisualName);
+            greetingFrames = ScanForFrames(idealVisualName, SliceBudgetMs);   // v1.7.2 (audit): no unbudgeted load at talk open
             
             if (greetingFrames.Count > 0)
             {
@@ -1058,7 +1065,7 @@ void InitializeWindowContent()
                     else
                         finalVisualName = playedName + Tag_Grt;
 
-                    greetingFrames = ScanForFrames(finalVisualName);
+                    greetingFrames = ScanForFrames(finalVisualName, SliceBudgetMs);
                 }
             }
 
@@ -1109,7 +1116,7 @@ void InitializeWindowContent()
             string moodTag = GetMoodTag();
             
             if (activeLoadCoroutine != null) StopCoroutine(activeLoadCoroutine);
-            
+            loadGen++;
             activeLoadCoroutine = StartCoroutine(LoadPortraitRoutine(portraitPanel, currentRecordId, moodTag));
 
             ManageOverlayPanel(portraitPanel);
@@ -1136,8 +1143,18 @@ void InitializeWindowContent()
             }
         }
 
+        // 1.8.0 stale-load guard (SSF Reverberated idea): every load takes a ticket; a newer load, a closed window or
+        // another NPC makes the old one stop at its next frame instead of writing into the new portrait.
+        int loadGen, audioGen;
+        bool LoadStillValid(int gen, int recordId, Panel targetPanel, PortraitAnimation anim)
+        {
+            return gen == loadGen && currentTalkWindow != null && currentRecordId == recordId
+                && activeAnimation == anim && anim != null && anim.panel == targetPanel;
+        }
+
         IEnumerator LoadPortraitRoutine(Panel targetPanel, int recordId, string moodTag)
         {
+            int gen = loadGen;
             string usedCif = null;
             string usedSuffix = ""; 
             Texture2D frameZero = null;
@@ -1192,20 +1209,28 @@ var strategies = new List<string>();
 
             // v1.5.0: frames already in the cache (preloaded) are added at once, so the loop never plays while it is
             // still growing (that wrapped early: 0,1,0,1,2,... = flicker when a portrait or mood came up).
+            PortraitAnimation anim = activeAnimation;
             if (!InCache($"{usedCif}_{recordId}{usedSuffix}-1"))
+            {
                 yield return null;
+                if (!LoadStillValid(gen, recordId, targetPanel, anim)) yield break;
+            }
 
             for (int f = 1; f < MaxFramesPerPortrait; f++)
             {
                 bool cached = InCache($"{usedCif}_{recordId}{usedSuffix}-{f}");
                 Texture2D tex = TryLoadSingleFrame(usedCif, recordId, usedSuffix, f);
                 if (tex == null) break; 
-                if (activeAnimation != null && activeAnimation.loopFrames != null) activeAnimation.loopFrames.Add(tex);
-                if (!cached) yield return null; 
+                if (anim.loopFrames != null) anim.loopFrames.Add(tex);
+                if (!cached)
+                {
+                    yield return null;
+                    if (!LoadStillValid(gen, recordId, targetPanel, anim)) yield break;
+                }
             }
 
-            LoadLoopConfig(usedCif, recordId, usedSuffix, activeAnimation.loopFrames);
-            activeLoadCoroutine = null;
+            LoadLoopConfig(usedCif, recordId, usedSuffix, anim.loopFrames);
+            if (gen == loadGen) activeLoadCoroutine = null;
         }
 
         Texture2D TryLoadSingleFrame(string cifName, int record, string suffix, int frame)
@@ -1220,7 +1245,7 @@ var strategies = new List<string>();
             string path = Path.Combine(Application.streamingAssetsPath, "Sound", "PortraitSounds", fileNameNoExt + ".wav");
             if (File.Exists(path))
             {
-                StartCoroutine(LoadAndPlayAudioDisk(path, isReaction));
+                StartCoroutine(LoadAndPlayAudioDisk(path, isReaction, ++audioGen));
                 return true;
             }
 
@@ -1251,13 +1276,16 @@ var strategies = new List<string>();
             }
         }
 
-        IEnumerator LoadAndPlayAudioDisk(string path, bool isReaction)
+ 
+        IEnumerator LoadAndPlayAudioDisk(string path, bool isReaction, int gen)
         {
             string url = "file://" + path.Replace("\\", "/");
             using (UnityWebRequest www = UnityWebRequestMultimedia.GetAudioClip(url, AudioType.WAV))
             {
                 yield return www.SendWebRequest();
                 if (www.isNetworkError || www.isHttpError) yield break;
+                // 1.8.0 stale-load guard: a newer sound or a closed window wins; this one is dropped
+                if (gen != audioGen || currentTalkWindow == null) yield break;
                 
                 AudioClip clip = DownloadHandlerAudioClip.GetContent(www);
                 PlayClip(clip, isReaction);
@@ -1291,8 +1319,14 @@ var strategies = new List<string>();
         public const int PreloadMaxNpcs = 24;
         static readonly string[] PreloadSuffixes = { "", "_Low", "_Hap", "_Ang", "_Low_Hap", "_Low_Ang" };
 
+        // v1.7.2 (audit): bundle frames the preload is still loading in the background. A synchronous load of the same
+        // asset meanwhile can stall Unity (suspected tester freeze on refused NPCs, whose _Ang frames preload last).
+        static readonly HashSet<string> inFlight = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        const int MaxInFlight = 8;
+
         Texture2D GetFrame(string texName)
         {
+            if (inFlight.Contains(texName)) return null;   // not cached as a miss: the preload will store it
             Texture2D t;
             if (frameCache.TryGetValue(texName, out t))
             {
@@ -1348,8 +1382,11 @@ var strategies = new List<string>();
         bool preloadHooked, preloadRunning;
         string preloadWhy;
 
+        int preloadGen;   // 1.8.0 stale-load guard: a newer transition stops a running preload at its next safe point
         void SchedulePreload(string why)
         {
+            preloadGen++;
+            HarmonyLoader.Guard.CheckSoon(1f);   // 1.8.0: another mod may patch on load
             if (!PreloadEnabled) return;
             preloadAt = Time.realtimeSinceStartup + 2.5f;
             preloadWhy = why;
@@ -1367,6 +1404,12 @@ var strategies = new List<string>();
                 DaggerfallWorkshop.Game.Serialization.SaveLoadManager.OnLoad += sd => SchedulePreload("game loaded");
                 SchedulePreload("mod started");
             }
+            if (preloadRunning && Time.realtimeSinceStartup - preloadStartedAt > 120f)
+            {
+                preloadRunning = false;   // v1.7.2 (audit): an exception inside the routine left it stuck for the session
+                inFlight.Clear();
+                Debug.Log("[DynamicPortraits] Preload: previous run never finished; allowed again.");
+            }
             if (preloadAt < 0f || preloadRunning || Time.realtimeSinceStartup < preloadAt) return;
             if (GameManager.Instance == null || !GameManager.Instance.IsPlayingGame() || DaggerfallUI.Instance == null
                 || !(DaggerfallUI.UIManager.TopWindow is DaggerfallHUD))
@@ -1376,9 +1419,18 @@ var strategies = new List<string>();
             StartCoroutine(PreloadRoutine(preloadWhy));
         }
 
+        float preloadStartedAt;
+        void PreloadStopped(string why)
+        {
+            preloadRunning = false;
+            Debug.Log("[DynamicPortraits] Preload (" + why + ") stopped: a newer transition came first.");
+        }
+
         IEnumerator PreloadRoutine(string why)
         {
             preloadRunning = true;
+            int gen = preloadGen;
+            preloadStartedAt = Time.realtimeSinceStartup;
             var total = System.Diagnostics.Stopwatch.StartNew();
             double mainMs = 0, worstMs = 0;
             int npcs = 0, frames = 0;
@@ -1407,6 +1459,7 @@ var strategies = new List<string>();
             var cifs = new Dictionary<int, string>();
             foreach (var entry in list)
             {
+                if (gen != preloadGen) { PreloadStopped(why); yield break; }
                 int rec = entry.Value;
                 string cif;
                 if (!cifByRecord.TryGetValue(rec, out cif))
@@ -1440,6 +1493,8 @@ var strategies = new List<string>();
                     if (!cifs.TryGetValue(entry.Value, out cif)) continue;
                     foreach (string suffix in passes[pass])
                     {
+                        // safe point: no request of this routine is in flight here
+                        if (gen != preloadGen) { PreloadStopped(why); yield break; }
                         var requests = new List<KeyValuePair<string, AssetBundleRequest>>();
                         for (int f = 0; f < MaxFramesPerPortrait; f++)
                         {
@@ -1450,7 +1505,23 @@ var strategies = new List<string>();
                             if (src == 0) { frameMiss.Add(name); break; }
                             while (currentTalkWindow != null) yield return null;   // never compete with an open conversation
                             if (src == 2)
+                            {
                                 requests.Add(new KeyValuePair<string, AssetBundleRequest>(name, owner.AssetBundle.LoadAssetAsync<Texture2D>(name)));
+                                inFlight.Add(name);
+                                // v1.7.2 (audit): at most 8 bundle loads in flight; a talk opened meanwhile must never
+                                // load the same asset synchronously while it is still loading in the background.
+                                if (requests.Count >= MaxInFlight)
+                                {
+                                    foreach (var kv in requests)
+                                    {
+                                        if (!kv.Value.isDone) yield return kv.Value;
+                                        inFlight.Remove(kv.Key);
+                                        Texture2D t = kv.Value.asset as Texture2D;
+                                        if (t != null) { if (!InCache(kv.Key)) StoreFrame(kv.Key, t); frames++; } else frameMiss.Add(kv.Key);
+                                    }
+                                    requests.Clear();
+                                }
+                            }
                             else
                             {
                                 sw.Reset(); sw.Start();
@@ -1462,8 +1533,9 @@ var strategies = new List<string>();
                         foreach (var kv in requests)
                         {
                             if (!kv.Value.isDone) yield return kv.Value;
+                            inFlight.Remove(kv.Key);
                             Texture2D t = kv.Value.asset as Texture2D;
-                            if (t != null) { StoreFrame(kv.Key, t); frames++; } else frameMiss.Add(kv.Key);
+                            if (t != null) { if (!InCache(kv.Key)) StoreFrame(kv.Key, t); frames++; } else frameMiss.Add(kv.Key);
                         }
                         yield return null;
                     }
@@ -1566,9 +1638,13 @@ var strategies = new List<string>();
 
         Texture2D LoadTexture(string path)
         {
-            byte[] fileData = File.ReadAllBytes(path);
-            Texture2D tex = new Texture2D(2, 2);
-            tex.LoadImage(fileData); 
+            byte[] fileData;
+            try { fileData = File.ReadAllBytes(path); }
+            catch (Exception e) { Debug.LogWarning("[DynamicPortraits] Could not read " + path + ": " + e.Message); return null; }
+            // v1.7.2 (audit): no mipmaps (point-filtered portraits never use them; saves a third of the memory);
+            // a file that is not a valid image is not cached as a frame.
+            Texture2D tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+            if (!tex.LoadImage(fileData)) { Destroy(tex); return null; }
             tex.filterMode = FilterMode.Point;
             tex.name = CustomTexTag; 
             return tex;
@@ -1929,8 +2005,8 @@ var strategies = new List<string>();
         private const string HarmonyAssemblyPath = "Mods/0Harmony.dll";
         private const string HarmonyPatchId = "com.meinkrank.dynamicportraits";
 
-        private static object harmonyInstance;
-        private static Type harmonyType;
+        // DP 1.8.0: every patch goes through the guard (provider's Harmony copy, patches checked and re-added)
+        public static readonly HarmonyGuard Guard = new HarmonyGuard("[DynamicPortraits] ", HarmonyPatchId);
 
         public static bool Patched;
         public static float NextTry;
@@ -1972,11 +2048,8 @@ var strategies = new List<string>();
                 if (Time.frameCount < NotBeforeFrame) return;
                 NextTry = Time.realtimeSinceStartup + 3f;
                 // 1. Harmony: use the one another mod already loaded (e.g. a Harmony provider mod), else the DLL on disk.
-                Assembly harmonyAssembly = null;
-                foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
-                {
-                    try { if (asm.GetType("HarmonyLib.Harmony", false) != null) { harmonyAssembly = asm; break; } } catch { }
-                }
+                // 1.8.0: Daggerfall.Harmony's own copy wins over any other loaded copy; every copy is listed.
+                Assembly harmonyAssembly = Guard.PickLoaded();
                 if (harmonyAssembly == null && HarmonyProviderModEnabled())
                 {
                     if (!providerWaitLogged) { providerWaitLogged = true; Debug.Log("[DynamicPortraits] Harmony provider mod enabled; waiting for its library (no second 0Harmony.dll)."); }
@@ -1996,43 +2069,15 @@ var strategies = new List<string>();
                     }
                     harmonyAssembly = Assembly.LoadFrom(fullPath);
                 }
-                harmonyType = harmonyAssembly.GetType("HarmonyLib.Harmony");
-
-                if (harmonyType == null) { Patched = true; Debug.LogError("[DynamicPortraits] HarmonyLib.Harmony type not found."); return; }
-
-                // 2. Create Harmony Instance
-                ConstructorInfo ctor = harmonyType.GetConstructor(new[] { typeof(string) });
-                harmonyInstance = ctor.Invoke(new object[] { HarmonyPatchId });
-
-                // 3. Find the Patch Method via Reflection
-                var patchMethods = harmonyType.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                MethodInfo patchMethod = null;
-                bool hasFiveParams = false;
-
-                foreach (var method in patchMethods)
-                {
-                    if (method.Name != "Patch") continue;
-                    var parameters = method.GetParameters();
-                    // We look for Patch(MethodBase original, HarmonyMethod prefix, HarmonyMethod postfix, ...)
-                    if ((parameters.Length == 4 || parameters.Length == 5) &&
-                        parameters[0].ParameterType == typeof(MethodBase) &&
-                        parameters[1].ParameterType.Name == "HarmonyMethod")
-                    {
-                        patchMethod = method;
-                        hasFiveParams = parameters.Length == 5;
-                        break;
-                    }
-                }
-
-                if (patchMethod == null) { Patched = true; Debug.LogError("[DynamicPortraits] Patch method not found."); return; }
+                if (!Guard.Init(harmonyAssembly)) { Patched = true; return; }
 
                 // --- APPLY PATCH 1: Standard Portrait ---
-                PatchTarget(patchMethod, harmonyAssembly, hasFiveParams,
+                PatchTarget(
                     typeof(DaggerfallTalkWindow).GetMethod("SetNPCPortrait", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public),
                     typeof(PortraitPatches).GetMethod("SetNPCPortrait_Postfix", BindingFlags.Static | BindingFlags.Public));
 
                 // --- APPLY PATCH 2: Reaction Rolls ---
-                PatchTarget(patchMethod, harmonyAssembly, hasFiveParams,
+                PatchTarget(
                     typeof(TalkManager).GetMethod("GetReactionToPlayer_0_1_2", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public),
                     typeof(PortraitPatches).GetMethod("ReactionRoll_Postfix", BindingFlags.Static | BindingFlags.Public));
 
@@ -2051,14 +2096,14 @@ var strategies = new List<string>();
 
                 if (adType != null)
                 {
-                    PatchTarget(patchMethod, harmonyAssembly, hasFiveParams,
+                    PatchTarget(
                         adType.GetMethod("SetNPCPortrait", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public),
                         typeof(PortraitPatches).GetMethod("SetNPCPortrait_Postfix", BindingFlags.Static | BindingFlags.Public));
                     Debug.Log("[DynamicPortraits] Advanced Dialogue compatibility applied.");
                 }
 
                 Patched = true;
-                Debug.Log("[DynamicPortraits] Harmony patches applied manually (Harmony " + harmonyAssembly.GetName().Version + ").");
+                Debug.Log("[DynamicPortraits] Harmony patches applied manually (Harmony " + Guard.LibraryName + ").");
             }
             catch (Exception ex)
             {
@@ -2067,21 +2112,10 @@ var strategies = new List<string>();
             }
         }
 
-        static void PatchTarget(MethodInfo patchMethod, Assembly harmonyAss, bool fiveParams, MethodInfo original, MethodInfo postfix)
+        static void PatchTarget(MethodInfo original, MethodInfo postfix)
         {
             if (original == null || postfix == null) return;
-
-            // Create new HarmonyMethod(postfix)
-            Type harmonyMethodType = harmonyAss.GetType("HarmonyLib.HarmonyMethod");
-            ConstructorInfo harmonyMethodCtor = harmonyMethodType.GetConstructor(new[] { typeof(MethodInfo) });
-            object postfixObj = harmonyMethodCtor.Invoke(new object[] { postfix });
-
-            // Invoke harmony.Patch(...)
-            object[] args = fiveParams 
-                ? new object[] { original, null, postfixObj, null, null } 
-                : new object[] { original, null, postfixObj, null };
-            
-            patchMethod.Invoke(harmonyInstance, args);
+            Guard.Apply(original, postfix, false);
         }
     }
 
@@ -2090,14 +2124,470 @@ var strategies = new List<string>();
     {
         public static void SetNPCPortrait_Postfix(DaggerfallTalkWindow __instance, DaggerfallTalkWindow.FacePortraitArchive facePortraitArchive, int recordId)
         {
-            if (DynamicPortraitsMain.Instance != null)
-                DynamicPortraitsMain.Instance.OnPortraitSet(__instance, facePortraitArchive, recordId);
+            // v1.7.2 (audit): never let an exception escape into DFU's talk flow
+            try
+            {
+                if (DynamicPortraitsMain.Instance != null)
+                    DynamicPortraitsMain.Instance.OnPortraitSet(__instance, facePortraitArchive, recordId);
+            }
+            catch (Exception e) { UnityEngine.Debug.LogError("[DynamicPortraits] Portrait set failed: " + e); }
         }
 
         public static void ReactionRoll_Postfix(int __result)
         {
-            if (DynamicPortraitsMain.Instance != null)
-                DynamicPortraitsMain.Instance.OnReactionRoll(__result);
+            try
+            {
+                if (DynamicPortraitsMain.Instance != null)
+                    DynamicPortraitsMain.Instance.OnReactionRoll(__result);
+            }
+            catch (Exception e) { UnityEngine.Debug.LogError("[DynamicPortraits] Reaction failed: " + e); }
+        }
+    }
+
+// Harmony guard (DP 1.8.0 / CM v0.77.0, user 2026-12-20: "his 1.4.3 fix for mods going silent when a second Harmony copy is
+// loaded"; idea from Sprite Sound Framework - Reverberated 1.4.3, see research/ssf-reverberated-study.md).
+//
+// Before this, DP took the first loaded assembly that had HarmonyLib.Harmony and never looked again. When two
+// copies of 0Harmony are loaded (Better Town Performance ships its own), patches made through one copy can drop
+// the other copy's patches, and the mod goes silent with nothing in the log.
+//
+//   1. Library: Daggerfall.Harmony's own copy first (the one every other mod shares), else the first loaded copy.
+//      Every copy is listed in Player.log; more than one is a warning naming them.
+//   2. Every patch DP makes is remembered (original, our method, prefix/postfix).
+//   3. Check: one frame after patching, 2 s later, then every 20 s and 1 s after each door transition / game load,
+//      Harmony.GetPatchInfo must still list OUR owner id with OUR method. A missing one is added again (at most
+//      3 times per method, each time a warning). Only our own patches are ever added; nothing of another mod is
+//      removed (no UnpatchAll).
+//   4. Other copies: if another copy has patches on one of our methods but does not know ours, that copy rebuilt
+//      the method without us. That is only reported (once per method): re-patching would fight the other mod.
+//
+// Everything goes through reflection: DP has no compile-time reference to Harmony.
+
+    public sealed class HarmonyGuard
+    {
+        const int MaxReapply = 3;
+        const float FirstCheckDelay = 2f, CheckEvery = 20f;
+
+        sealed class Entry
+        {
+            public MethodBase Original;
+            public MethodInfo Method;
+            public bool Prefix;
+            public int Reapplied;
+            public bool GaveUp, ForeignWarned;
+        }
+
+        readonly string tag, id;
+        readonly List<Entry> entries = new List<Entry>();
+        readonly List<KeyValuePair<string, MethodInfo>> otherCopies = new List<KeyValuePair<string, MethodInfo>>();
+        object harmony;
+        MethodInfo patchMethod, getPatchInfo;
+        bool fiveParams;
+        Type harmonyMethodType;
+        int checkFrame = -1;
+        float nextCheck = -1f;
+        bool firstReported;
+
+        public int Count { get { return entries.Count; } }
+        public int Reapplied { get; private set; }
+        public int Missing { get; private set; }
+        public int ForeignDrops { get; private set; }
+        public int Checks { get; private set; }
+        public string LibraryName { get; private set; }
+        public bool Ready { get { return harmony != null && patchMethod != null; } }
+
+        public HarmonyGuard(string logTag, string harmonyId)
+        {
+            tag = logTag;
+            id = harmonyId;
+        }
+
+        static bool HasHarmony(Assembly a)
+        {
+            try { return a != null && a.GetType("HarmonyLib.Harmony", false) != null; } catch { return false; }
+        }
+
+        // Daggerfall.Harmony's copy: its HarmonyRef derives from HarmonyLib.Harmony (the same check SSF does).
+        static Assembly ProviderLibrary()
+        {
+            try
+            {
+                var mm = ModManager.Instance;
+                if (mm == null) return null;
+                foreach (Mod m in mm.GetAllMods())
+                {
+                    if (m == null || !m.Enabled) continue;
+                    string n = ((m.Title ?? "") + "|" + (m.FileName ?? "")).ToLowerInvariant();
+                    if (!n.Contains("harmony")) continue;
+                    Type r = null;
+                    try { r = m.GetCompiledType("Daggerfall.Harmony.HarmonyRef"); } catch { }
+                    if (r != null && r.BaseType != null && HasHarmony(r.BaseType.Assembly)) return r.BaseType.Assembly;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        static List<Assembly> AllLibraries()
+        {
+            var list = new List<Assembly>();
+            foreach (Assembly a in AppDomain.CurrentDomain.GetAssemblies())
+                if (HasHarmony(a)) list.Add(a);
+            return list;
+        }
+
+        // The library to patch with, or null when none is loaded yet. Logs the choice and every copy once.
+        public Assembly PickLoaded()
+        {
+            List<Assembly> all = AllLibraries();
+            if (all.Count == 0) return null;
+            Assembly provider = ProviderLibrary();
+            Assembly lib = provider != null && all.Contains(provider) ? provider : all[0];
+            var names = new List<string>();
+            for (int i = 0; i < all.Count; i++)
+                names.Add("#" + (i + 1) + " " + all[i].FullName + (all[i] == lib ? " (used)" : ""));
+            string line = tag + "Harmony library: " + lib.GetName().Name + " " + lib.GetName().Version
+                + (provider != null && lib == provider ? " from Daggerfall.Harmony" : " (first loaded copy)") + "; loaded copies: " + string.Join(" | ", names.ToArray());
+            if (all.Count > 1)
+                Debug.LogWarning(line + ". More than one Harmony copy is loaded (a mod ships its own 0Harmony). Patches made through another copy can silently drop ours; DP checks its patches and adds missing ones again.");
+            else
+                Debug.Log(line);
+            return lib;
+        }
+
+        // Builds the Harmony instance and finds Patch / GetPatchInfo. False = unusable library.
+        public bool Init(Assembly lib)
+        {
+            Type harmonyType = lib.GetType("HarmonyLib.Harmony");
+            harmonyMethodType = lib.GetType("HarmonyLib.HarmonyMethod");
+            if (harmonyType == null || harmonyMethodType == null) { Debug.LogError(tag + "Harmony types not found."); return false; }
+            LibraryName = lib.GetName().Name + " " + lib.GetName().Version;
+            foreach (MethodInfo m in harmonyType.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+            {
+                if (m.Name != "Patch") continue;
+                ParameterInfo[] p = m.GetParameters();
+                if ((p.Length == 4 || p.Length == 5) && p[0].ParameterType == typeof(MethodBase) && p[1].ParameterType.Name == "HarmonyMethod")
+                {
+                    patchMethod = m;
+                    fiveParams = p.Length == 5;
+                    break;
+                }
+            }
+            if (patchMethod == null) { Debug.LogError(tag + "Harmony Patch method not found."); return false; }
+            getPatchInfo = harmonyType.GetMethod("GetPatchInfo", BindingFlags.Static | BindingFlags.Public, null, new[] { typeof(MethodBase) }, null);
+            if (getPatchInfo == null) Debug.LogWarning(tag + "Harmony.GetPatchInfo not found; patches can't be checked after start-up.");
+            harmony = harmonyType.GetConstructor(new[] { typeof(string) }).Invoke(new object[] { id });
+
+            otherCopies.Clear();
+            foreach (Assembly a in AllLibraries())
+            {
+                if (a == lib) continue;
+                Type t = a.GetType("HarmonyLib.Harmony", false);
+                MethodInfo g = t != null ? t.GetMethod("GetPatchInfo", BindingFlags.Static | BindingFlags.Public, null, new[] { typeof(MethodBase) }, null) : null;
+                if (g != null) otherCopies.Add(new KeyValuePair<string, MethodInfo>(a.FullName, g));
+            }
+            checkFrame = Time.frameCount + 1;
+            return true;
+        }
+
+        // Patches and remembers it. Throws like Harmony does (callers keep their own try/catch).
+        public void Apply(MethodBase original, MethodInfo method, bool prefix)
+        {
+            Invoke(original, method, prefix);
+            foreach (Entry e in entries)
+                if (e.Original == original && e.Method == method && e.Prefix == prefix) return;
+            entries.Add(new Entry { Original = original, Method = method, Prefix = prefix });
+        }
+
+        void Invoke(MethodBase original, MethodInfo method, bool prefix)
+        {
+            object hm = harmonyMethodType.GetConstructor(new[] { typeof(MethodInfo) }).Invoke(new object[] { method });
+            object[] args = fiveParams
+                ? new object[] { original, prefix ? hm : null, prefix ? null : hm, null, null }
+                : new object[] { original, prefix ? hm : null, prefix ? null : hm, null };
+            patchMethod.Invoke(harmony, args);
+        }
+
+        // Door transition / game load: check soon (another mod may patch on load).
+        public void CheckSoon(float delay)
+        {
+            if (!Ready || entries.Count == 0) return;
+            float t = Time.realtimeSinceStartup + delay;
+            if (nextCheck < 0f || t < nextCheck) nextCheck = t;
+        }
+
+        // Call every frame; does nothing until a check is due.
+        public void Tick()
+        {
+            if (!Ready || entries.Count == 0 || getPatchInfo == null) return;
+            float now = Time.realtimeSinceStartup;
+            if (checkFrame >= 0)
+            {
+                if (Time.frameCount < checkFrame) return;
+                checkFrame = -1;
+                Check();
+                nextCheck = now + FirstCheckDelay;
+                return;
+            }
+            if (nextCheck >= 0f && now < nextCheck) return;
+            Check();
+            nextCheck = now + CheckEvery;
+        }
+
+        static object Member(object o, string name)
+        {
+            if (o == null) return null;
+            Type t = o.GetType();
+            FieldInfo f = t.GetField(name, BindingFlags.Instance | BindingFlags.Public);
+            if (f != null) return f.GetValue(o);
+            PropertyInfo p = t.GetProperty(name, BindingFlags.Instance | BindingFlags.Public);
+            return p != null ? p.GetValue(o, null) : null;
+        }
+
+        // info = Harmony's Patches object for a method; list = "Prefixes" / "Postfixes".
+        bool Lists(object info, string list, MethodInfo method)
+        {
+            IEnumerable patches = Member(info, list) as IEnumerable;
+            if (patches == null) return false;
+            foreach (object p in patches)
+                if (Member(p, "owner") as string == id && method.Equals(Member(p, "PatchMethod"))) return true;
+            return false;
+        }
+
+        bool KnowsOwner(object info)
+        {
+            foreach (string list in new[] { "Prefixes", "Postfixes", "Transpilers", "Finalizers" })
+            {
+                IEnumerable patches = Member(info, list) as IEnumerable;
+                if (patches == null) continue;
+                foreach (object p in patches)
+                    if (Member(p, "owner") as string == id) return true;
+            }
+            return false;
+        }
+
+        static bool AnyPatches(object info)
+        {
+            foreach (string list in new[] { "Prefixes", "Postfixes", "Transpilers", "Finalizers" })
+            {
+                IEnumerable patches = Member(info, list) as IEnumerable;
+                if (patches != null) foreach (object p in patches) return true;
+            }
+            return false;
+        }
+
+        static string Name(MethodBase m) { return m.DeclaringType != null ? m.DeclaringType.Name + "." + m.Name : m.Name; }
+
+        // Returns the number of our patches that are in place right now (missing ones are added again first).
+        public int Check()
+        {
+            if (!Ready || getPatchInfo == null) return entries.Count;
+            Checks++;
+            int ok = 0, missing = 0;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            foreach (Entry e in entries)
+            {
+                bool present;
+                try { present = Lists(getPatchInfo.Invoke(null, new object[] { e.Original }), e.Prefix ? "Prefixes" : "Postfixes", e.Method); }
+                catch { present = true; }   // can't tell: never re-patch on a failed read
+                if (!present)
+                {
+                    missing++;
+                    if (e.Reapplied < MaxReapply)
+                    {
+                        e.Reapplied++;
+                        Reapplied++;
+                        try
+                        {
+                            Invoke(e.Original, e.Method, e.Prefix);
+                            Debug.LogWarning(tag + "Harmony check: our " + (e.Prefix ? "prefix" : "postfix") + " on " + Name(e.Original)
+                                + " was gone (another mod removed or replaced it); added again (" + e.Reapplied + "/" + MaxReapply + ").");
+                            present = true;
+                        }
+                        catch (Exception ex) { Debug.LogWarning(tag + "Harmony check: adding " + Name(e.Original) + " again failed: " + ex.Message); }
+                    }
+                    else if (!e.GaveUp)
+                    {
+                        e.GaveUp = true;
+                        Debug.LogWarning(tag + "Harmony check: " + Name(e.Original) + " keeps losing our patch; stopped adding it again. Another mod clears patches repeatedly; that DP feature may not work.");
+                    }
+                }
+                if (present) ok++;
+                if (!e.ForeignWarned)
+                    foreach (var other in otherCopies)
+                    {
+                        object info = null;
+                        try { info = other.Value.Invoke(null, new object[] { e.Original }); } catch { }
+                        if (info == null || !AnyPatches(info) || KnowsOwner(info)) continue;
+                        e.ForeignWarned = true;
+                        ForeignDrops++;
+                        Debug.LogWarning(tag + "Harmony check: another Harmony copy (" + other.Key + ") has patched " + Name(e.Original)
+                            + " without knowing CM's patch, so DP's hook there may be silent. Remove the extra 0Harmony copy (keep Daggerfall.Harmony's).");
+                        break;
+                    }
+            }
+            Missing = missing;
+            if (!firstReported)
+            {
+                firstReported = true;
+                Debug.Log(string.Format(tag + "Harmony check: {0} of {1} patch(es) in place after start-up ({2}), {3:0.00} ms.", ok, entries.Count, LibraryName, sw.Elapsed.TotalMilliseconds));
+            }
+            else if (missing > 0 || false)
+                Debug.Log(string.Format(tag + "Harmony check #{0}: {1} of {2} in place, {3} were missing, {4:0.00} ms.", Checks, ok, entries.Count, missing, sw.Elapsed.TotalMilliseconds));
+            return ok;
+        }
+
+        // Self-test: every remembered patch is in place (after the check's own repair).
+        public string TestRun()
+        {
+            if (!Ready) return "ok";   // Harmony not available: nothing to check
+            if (entries.Count == 0) return "FAIL no patches remembered";
+            int ok = Check();
+            return ok == entries.Count ? "ok" : "FAIL " + (entries.Count - ok) + " of " + entries.Count + " patch(es) missing";
+        }
+    }
+
+// Own log file (DP 1.8.0 / CM v0.77.0, user 2026-12-20: "Own log file: it writes to its own file that can be turned on and off
+// live, without touching Player.log."; idea from Sprite Sound Framework - Reverberated's SpriteSoundLog).
+//
+// Setting Options > OwnLogFile (OFF by default, like the tester log: testers' Player.log files keep DP's lines
+// unless they turn it on). While on, every Unity log line that starts with "[DynamicPortraits]" (DP's normal
+// lines, tester log lines, freeze-watch lines) goes to DP-log.txt instead of Player.log. Warnings, errors and
+// exceptions go to BOTH files, so a tester's Player.log still shows anything that went wrong.
+//   - File: next to Player.log (Application.persistentDataPath), the same folder as CM-freeze-watch.txt.
+//   - The first time it is turned on in a game session, the last session's file is kept as DP-log-prev.txt and a
+//     fresh file starts; turning it off and on again in the same session appends ("resumed").
+//   - It is a filter in front of Unity's log handler; every other mod's line passes through untouched. If another
+//     mod replaces the handler after us, DP's lines simply stay in Player.log.
+//   - A disk error turns the file off for the session (one warning) and lines go to Player.log again.
+
+    public static class LogFile
+    {
+        const string Prefix = "[DynamicPortraits]";
+        const string FileName = "DP-log.txt", PrevName = "DP-log-prev.txt";
+
+        sealed class Filter : ILogHandler
+        {
+            public ILogHandler Next;
+            public void LogFormat(LogType type, UnityEngine.Object context, string format, params object[] args)
+            {
+                if (Enabled && !failed && args != null && args.Length == 1 && format == "{0}")
+                {
+                    string s = args[0] as string;
+                    if (s != null && s.StartsWith(Prefix, StringComparison.Ordinal) && Write(type, s) && type == LogType.Log)
+                        return;   // plain lines only in our file; warnings and errors also reach Player.log
+                }
+                Next.LogFormat(type, context, format, args);
+            }
+            public void LogException(Exception exception, UnityEngine.Object context) { Next.LogException(exception, context); }
+        }
+
+        static readonly object Gate = new object();
+        static Filter filter;
+        static StreamWriter writer;
+        static bool rotated, failed;
+        public static bool Enabled { get; private set; }
+        public static string Path { get; private set; }
+
+        public static void SetEnabled(bool on)
+        {
+            lock (Gate)
+            {
+                if (on == Enabled) return;
+                if (!on)
+                {
+                    Write(LogType.Log, Prefix + " Own log file turned off; lines go to Player.log again.");
+                    Enabled = false;
+                    Close();
+                    Debug.Log(Prefix + " Own log file off.");
+                    return;
+                }
+                failed = false;
+                if (!Open()) return;
+                if (filter == null)
+                {
+                    filter = new Filter { Next = Debug.unityLogger.logHandler };
+                    Debug.unityLogger.logHandler = filter;
+                    Application.quitting += () => { lock (Gate) { Enabled = false; Close(); } };
+                }
+                else if (Debug.unityLogger.logHandler != filter)
+                {
+                    // another mod put its own handler in front since: chain behind it again (never drop theirs)
+                    filter.Next = Debug.unityLogger.logHandler;
+                    Debug.unityLogger.logHandler = filter;
+                }
+                Enabled = true;
+                Debug.Log(Prefix + " Own log file on: DP's lines now go to " + Path + " (warnings and errors also stay in Player.log).");
+            }
+        }
+
+        static bool Open()
+        {
+            try
+            {
+                string folder = Application.persistentDataPath;
+                Path = System.IO.Path.Combine(folder, FileName);
+                string prev = System.IO.Path.Combine(folder, PrevName);
+                var stream = new FileStream(Path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+                bool resumed = rotated;
+                try
+                {
+                    if (!rotated && stream.Length > 0)
+                        using (var backup = new FileStream(prev, FileMode.Create, FileAccess.Write, FileShare.Read))
+                            stream.CopyTo(backup);
+                    if (rotated) stream.Position = stream.Length;
+                    else { stream.Position = 0; stream.SetLength(0); }
+                    rotated = true;
+                    writer = new StreamWriter(stream, new System.Text.UTF8Encoding(false));
+                    stream = null;   // the writer owns it now
+                    writer.AutoFlush = true;
+                    writer.WriteLine((resumed ? "# DP log resumed (same session) " : "# DP log session opened ")
+                        + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture));
+                }
+                finally { if (stream != null) stream.Dispose(); }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                failed = true;
+                Close();
+                Debug.LogWarning(Prefix + " Own log file can't be written (" + ex.Message + "); DP's lines stay in Player.log.");
+                return false;
+            }
+        }
+
+        static bool Write(LogType type, string line)
+        {
+            lock (Gate)
+            {
+                if (writer == null || failed) return false;
+                try
+                {
+                    string level = type == LogType.Log ? "" : type == LogType.Warning ? "WARN " : "ERROR ";
+                    writer.WriteLine(DateTime.Now.ToString("HH:mm:ss.fff", System.Globalization.CultureInfo.InvariantCulture) + " " + level + line);
+                    return true;
+                }
+                catch (Exception)
+                {
+                    failed = true;
+                    Close();
+                    return false;   // the caller passes the line on to Player.log
+                }
+            }
+        }
+
+        static void Close()
+        {
+            StreamWriter w = writer;
+            writer = null;
+            if (w != null) { try { w.Dispose(); } catch { } }
+        }
+
+        // Self-test: when on, the file is open.
+        public static string TestRun()
+        {
+            if (!Enabled) return "ok";
+            return writer != null ? "ok" : "FAIL on but no file open";
         }
     }
 }
