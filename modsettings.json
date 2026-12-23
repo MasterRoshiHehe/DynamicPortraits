@@ -12,14 +12,14 @@
           "$type": "DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings.ToggleKey",
           "Value": true,
           "Name": "ShiftFromDialogue",
-          "Description": "The portrait mood shifts during a conversation: two lost reaction rolls in a row make the NPC angry, two won make them happy. Resets when the window closes."
+          "Description": "The portrait mood shifts during a conversation:\rtwo lost reaction rolls in a row make the NPC\rangry, two won make them happy. Resets when the\rwindow closes."
         },
         {
           "$version": "v1",
           "$type": "DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings.ToggleKey",
           "Value": true,
           "Name": "AllowExternal",
-          "Description": "Let other mods (Conversation Mode) set the mood and play reactions (greeting and refusal lines, quest accept/decline, tone)."
+          "Description": "Let other mods (Conversation Mode) set the mood\rand play reactions (greeting and refusal lines,\rquest accept/decline, tone)."
         }
       ]
     },
@@ -34,7 +34,7 @@
           "$type": "DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings.ToggleKey",
           "Value": true,
           "Name": "PortraitLook",
-          "Description": "Look at the portrait yourself: mouse wheel over it zooms at the cursor, click-drag pans, a fast flick switches between the Upper and Lower portrait (along the line set in the editor). Off while Conversation Mode is enabled (it has its own)."
+          "Description": "Look at the portrait yourself: mouse wheel over\rit zooms at the cursor, click-drag pans, a fast\rflick switches between the Upper and Lower\rportrait (along the line set in the editor). Off\rwhile Conversation Mode is enabled (it has its\rown)."
         },
         {
           "$version": "v1",
@@ -43,14 +43,14 @@
           "Max": 8.0,
           "Value": 4.0,
           "Name": "LookZoomMax",
-          "Description": "How far the mouse wheel can zoom into the portrait (1 = no zoom)."
+          "Description": "How far the mouse wheel can zoom into the\rportrait (1 = no zoom)."
         },
         {
           "$version": "v1",
           "$type": "DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings.ToggleKey",
           "Value": true,
           "Name": "LookZoomSwitch",
-          "Description": "Where the Upper and Lower portraits cover the same part of the NPC, zooming into that part of the Upper portrait switches to the Lower one at the same view; zooming back out switches back."
+          "Description": "Where the Upper and Lower portraits cover the\rsame part of the NPC, zooming into that part of\rthe Upper portrait switches to the Lower one at\rthe same view; zooming back out switches back."
         },
         {
           "$version": "v1",
@@ -59,7 +59,7 @@
           "Max": 6.0,
           "Value": 2.0,
           "Name": "FlickSpeed",
-          "Description": "How fast a flick must be to switch Upper/Lower, in screen heights per second. Slow drags only pan."
+          "Description": "How fast a flick must be to switch Upper/Lower,\rin screen heights per second. Slow drags only\rpan."
         },
         {
           "$version": "v1",
@@ -68,7 +68,7 @@
           "Max": 0.5,
           "Value": 0.12,
           "Name": "FlickDistance",
-          "Description": "How far a flick must travel to switch Upper/Lower, as a share of the screen height."
+          "Description": "How far a flick must travel to switch\rUpper/Lower, as a share of the screen height."
         }
       ]
     },
@@ -83,7 +83,7 @@
           "$type": "DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings.ToggleKey",
           "Value": true,
           "Name": "OwnLogFile",
-          "Description": "Own log file: while on, Dynamic Portraits' log lines go to DP-log.txt (next to Player.log) instead of Player.log; warnings and errors stay in both. Can be turned on and off while playing. The last session is kept as DP-log-prev.txt."
+          "Description": "Own log file: while on, Dynamic Portraits' log\rlines go to DP-log.txt (next to Player.log)\rinstead of Player.log; warnings and errors stay\rin both. Can be turned on and off while playing.\rThe last session is kept as DP-log-prev.txt."
         }
       ]
     }

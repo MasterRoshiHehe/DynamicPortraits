@@ -89,6 +89,19 @@ namespace DynamicPortraits
         bool hasPendingRequest;
         Coroutine activeLoadCoroutine; 
 
+        // 1.14.0 (user 12-23 06:33 local via CM: "if the portrait is animated, make sure the animation is paused the second
+        // the touch is initiated"): CM's open-hand Touch holds the portrait still. Frames stop changing (idle loop and reaction
+        // overrides); mood / pose swaps still show. Called by reflection from CM (DpMood.SetAnimationPaused); cleared when
+        // no talk window is open.
+        static bool animPaused;
+        public static bool AnimationPaused { get { return animPaused; } }
+        public static void SetAnimationPaused(bool paused)
+        {
+            if (animPaused == paused) return;
+            animPaused = paused;
+            Debug.Log("[DynamicPortraits] Portrait animation " + (paused ? "paused (touch)." : "resumed."));
+        }
+
         class PortraitAnimation
         {
             public Panel panel;
@@ -138,6 +151,9 @@ namespace DynamicPortraits
                 Debug.LogWarning("[DynamicPortraits] Settings not loaded, using defaults: " + e.Message);
             }
 
+            // 1.14.0: sidecar keys DP never reads (big body masks, hand-set outfit tags) are not merged into the NPCFR text
+            NpcSidecar.Skip = new[] { "BodyMask", "BodyMaskCen", "Outfit", "OutfitCen" };
+
             // v1.6.3: patched from Update after Daggerfall.Harmony's start-up wipe (see HarmonyLoader.NotBeforeFrame).
             HarmonyLoader.NotBeforeFrame = Time.frameCount + 2;
 
@@ -152,7 +168,11 @@ void Update()
                 HarmonyLoader.ApplyPatches();
             HarmonyLoader.Guard.Tick();   // 1.8.0: our patches still in place?
             if (DaggerfallUI.Instance == null || !(DaggerfallUI.UIManager.TopWindow is DaggerfallTalkWindow))
+            {
                 lastFrameWithoutTalk = Time.frameCount;
+                if (animPaused && currentTalkWindow == null) SetAnimationPaused(false);   // 1.14.0: never stays paused after the talk
+            }
+            float adt = animPaused ? 0f : dt;   // 1.14.0: frame time for the animation (0 while CM's touch holds it)
             TickCensor();
             TickPreload();
             // v1.4.2: read the click areas (all NPCFR JSONs) once in the game, not on the first conversation.
@@ -168,7 +188,7 @@ void Update()
             {
                 overrideTimer -= dt;
 
-                overrideFrameTimer += dt;
+                overrideFrameTimer += adt;
                 if (overrideFrameTimer >= FrameTime)
                 {
                     overrideFrameTimer -= FrameTime;
@@ -205,7 +225,7 @@ void Update()
                     else if (activeAnimation != null)
                     {
                         // FALLBACK: Keep Idle Animation running if we have audio but no visual override
-                        activeAnimation.Tick(dt);
+                        activeAnimation.Tick(adt);
                     }
                 }
                 // --- FIX ENDS HERE ---
@@ -222,21 +242,23 @@ void Update()
                     currentReactionState = ReactionType.None; 
                     if (audioSource.isPlaying) audioSource.Stop();
                     
-                    if (hadVisualOverride || moodDirty)
+                    if (hadVisualOverride || (moodDirty && !MoodIrrelevant) || poseDirty)   // v1.11.0: a pose set during it
                     {
-                        moodDirty = false;
+                        moodDirty = false; poseDirty = false;
                         RefreshVisuals(); 
                     }
+                    moodDirty = false;
                 }
             }
             else
             {
                 if (activeAnimation != null) 
-                    activeAnimation.Tick(dt);
-                if (moodDirty && currentTalkWindow != null && !audioSource.isPlaying)
+                    activeAnimation.Tick(adt);
+                if ((moodDirty || poseDirty) && currentTalkWindow != null && !audioSource.isPlaying)
                 {
-                    moodDirty = false;
-                    RefreshVisuals();
+                    bool reload = poseDirty || !MoodIrrelevant;   // v1.11.0: an Upper mood change doesn't reload a posed Lower
+                    moodDirty = false; poseDirty = false;
+                    if (reload) RefreshVisuals();
                 }
             }
 
@@ -270,6 +292,7 @@ void Update()
                     currentReactionState = ReactionType.None;
                     isLowerMode = false;
                     lowerOverride = null;
+                    lowerPose = null; poseDirty = false;   // v1.11.0
                     ResetMood();
                 }
             }
@@ -406,7 +429,7 @@ void Update()
         //   kind = "Win" | "Los" | "Grt". All reset when the talk window closes. Nothing here needs a talk
         //   window to exist; calls with no window open are ignored.
         // =====================================================================================================
-        public const int MoodApiVersion = 1;
+        public const int MoodApiVersion = 2;   // v1.10.0: + SetRestMood, IsMoodOwned, ReputationMood, RollSerial / RollWinStreak / RollLosStreak
         public static bool ShiftFromDialogue = true;   // setting Mood > ShiftFromDialogue
         public static bool AllowExternalMood = true;   // setting Mood > AllowExternal
         const int StreakToShift = 2;
@@ -429,9 +452,35 @@ void Update()
             Debug.Log("[DynamicPortraits] Mood settings: ShiftFromDialogue=" + ShiftFromDialogue + ", AllowExternal=" + AllowExternalMood);
         }
 
+        // v1.10.0 (CM 0.87.0 face engine, user 2026-12-21 06:40 "CM owns the face"): while a mod owns the mood, DP shows that
+        // mod's rest face when no override is set ("rep" = DP's reputation read, but still owned) and no longer shifts the mood
+        // after two won / lost answer rolls; it only counts them (RollSerial / RollWinStreak / RollLosStreak) for the owner.
+        static string externalRest;    // null = DP decides (reputation); "rep" | "" | "_Ang" | "_Hap"
+        public static int RollSerial, RollWinStreak, RollLosStreak;
+        public static bool IsMoodOwned { get { return externalRest != null; } }
+
+        /// <summary>API 2: the rest face for the talk ("Ang" | "Hap" | "" neutral | "rep" = DP's reputation read, owned); null = DP decides again.</summary>
+        public static void SetRestMood(string mood)
+        {
+            string was = externalRest;
+            externalRest = mood == null ? null : mood.Trim().Equals("rep", StringComparison.OrdinalIgnoreCase) ? "rep" : NormalizeMood(mood);
+            if (was != externalRest) Debug.Log("[DynamicPortraits] Rest mood " + (was ?? "(DP)") + " -> " + (externalRest ?? "(DP)") + ".");
+            var dp = Instance;
+            if (dp != null && dp.currentTalkWindow != null && dp.moodOverride == null && was != externalRest) dp.moodDirty = true;
+        }
+
+        /// <summary>API 2: DP's own reputation face right now ("Ang" | "Hap" | "").</summary>
+        public static string ReputationMood()
+        {
+            var dp = Instance;
+            if (dp == null) return "";
+            try { string t = dp.GetReputationMoodTag(); return t == Tag_Ang ? "Ang" : t == Tag_Hap ? "Hap" : ""; } catch { return ""; }
+        }
+
         string GetMoodTag()
         {
             if (moodOverride != null) return moodOverride;
+            if (externalRest != null && externalRest != "rep") return externalRest;
             return GetReputationMoodTag();
         }
 
@@ -454,6 +503,15 @@ void Update()
 
         void ShiftMoodFromRoll(int result)
         {
+            if (externalRest != null)
+            {
+                // v1.10.0: the owner decides; DP only counts
+                if (result == 2) { RollWinStreak++; RollLosStreak = 0; }
+                else if (result == 0) { RollLosStreak++; RollWinStreak = 0; }
+                else return;
+                RollSerial++;
+                return;
+            }
             if (!ShiftFromDialogue) return;
             if (result == 2) { winStreak++; losStreak = 0; }
             else if (result == 0) { losStreak++; winStreak = 0; }
@@ -480,6 +538,7 @@ void Update()
             moodOverride = null;
             moodOverrideUntil = 0f;
             winStreak = losStreak = 0;
+            RollWinStreak = RollLosStreak = 0;
             moodDirty = false;
         }
 
@@ -550,6 +609,51 @@ void Update()
             dp.moodDirty = false;
             dp.RefreshVisuals();
         }
+
+        // =====================================================================================================
+        // LOWER POSE API (v1.11.0, CM 0.92.0 "Lower pose", user 2026-12-21 17:47/18:09)
+        // The Lower portrait is a POSE, not a mood: Normal = the _Low file, Show = _Low_Hap (exposing), Cover = _Low_Ang
+        // (covering up). SetLowerPose(pose) makes the Low files follow the pose instead of the mood; the Upper portrait keeps
+        // following the mood. null = follow the mood as before (DP alone, or a mod that doesn't set it). Reset when the talk
+        // window closes. Found by reflection: LowerPoseApiVersion (const int), SetLowerPose(string), LowerPose.
+        // =====================================================================================================
+        public const int LowerPoseApiVersion = 1;
+        static string lowerPose;   // null | "Normal" | "Show" | "Cover"
+        bool poseDirty;
+        public static string LowerPose { get { return lowerPose; } }
+
+        /// <summary>API: "Normal" | "Show" | "Cover" for the Low files of this conversation; null = follow the mood.</summary>
+        public static void SetLowerPose(string pose)
+        {
+            string p = NormalizePose(pose);
+            if (p == lowerPose) return;
+            lowerPose = p;
+            var dp = Instance;
+            if (dp == null || dp.currentTalkWindow == null || !isLowerMode) return;
+            Debug.Log("[DynamicPortraits] Lower pose " + (p ?? "follows the mood") + " (API).");
+            if (dp.overrideTimer > 0f || (dp.audioSource != null && dp.audioSource.isPlaying)) { dp.poseDirty = true; return; }   // after the running greeting/reaction
+            dp.moodDirty = false;
+            dp.RefreshVisuals();
+        }
+
+        static string NormalizePose(string pose)
+        {
+            if (string.IsNullOrEmpty(pose)) return null;
+            string m = pose.Trim().ToLowerInvariant();
+            if (m == "show" || m == "hap" || m == "happy") return "Show";
+            if (m == "cover" || m == "ang" || m == "angry") return "Cover";
+            if (m == "normal" || m == "neutral") return "Normal";
+            return null;
+        }
+
+        // The mood tag the Low files use: the pose's while one is set, else the mood.
+        static string LowMood(string mood)
+        {
+            if (lowerPose == null) return mood;
+            return lowerPose == "Show" ? Tag_Hap : lowerPose == "Cover" ? Tag_Ang : "";
+        }
+        // In Lower mode with a pose set the mood doesn't change what is shown: no reload for a mood change.
+        static bool MoodIrrelevant { get { return isLowerMode && lowerPose != null; } }
 
         // =====================================================================================================
         // CLICK AREAS (v1.2.0)
@@ -689,11 +793,21 @@ void Update()
             if (npc == null)
                 return null;
             // 1.9.0: a censored portrait uses only its own "PortraitFocusCen" squares (the normal ones don't fit it)
-            List<ClickRecord> list = CensorBridge.IsCensoredPortrait(portrait) ? clickRecordsCen : clickRecords;
-            if (list.Count == 0)
-                return null;
+            bool cen = CensorBridge.IsCensoredPortrait(portrait);
+            List<ClickRecord> list = cen ? clickRecordsCen : clickRecords;
             int archive = npc.Data.billboardArchiveIndex;
             int record = npc.Data.billboardRecordIndex;
+            ClickRecord found = list.Count > 0 ? MatchClick(list, archive, record, portrait) : null;
+            // 1.13.0 (censor step 3, Lower borrow): a censored NPC in the Mixed look that may show the REGULAR Lower art
+            // (sidecar CenLowerFrom) and has no censored Lower square of its own uses the regular Lower square (the picture
+            // is the regular one). Never in the global Censored look.
+            if (cen && found == null && CensorBridge.LowerBorrowable(portrait))
+                found = MatchClick(clickRecords, archive, record, portrait);
+            return found;
+        }
+
+        static ClickRecord MatchClick(List<ClickRecord> list, int archive, int record, int portrait)
+        {
             ClickRecord byTexture = null, byPortrait = null;
             foreach (ClickRecord r in list)
             {
@@ -717,7 +831,7 @@ void Update()
                 string dir = Path.Combine(Application.streamingAssetsPath, "FlatReplacements");
                 if (Directory.Exists(dir))
                     foreach (string f in Directory.GetFiles(dir, "*.json"))
-                        ParseClickJson(File.ReadAllText(f));
+                        ParseClickJson(NpcSidecar.Merge(Path.GetFileName(f), File.ReadAllText(f)));   // 1.12.0 sidecar
             }
             catch (Exception ex) { Debug.LogWarning("[DynamicPortraits] Click areas, loose files: " + ex.Message); }
             try
@@ -731,14 +845,14 @@ void Update()
                             string p = path.Replace('\\', '/');
                             if (!p.EndsWith(".json", StringComparison.OrdinalIgnoreCase) || p.IndexOf("/FlatReplacements/", StringComparison.OrdinalIgnoreCase) < 0) continue;
                             TextAsset ta = m.GetAsset<TextAsset>(Path.GetFileName(p));
-                            if (ta != null) ParseClickJson(ta.text);
+                            if (ta != null) ParseClickJson(NpcSidecar.Merge(Path.GetFileName(p), ta.text));   // 1.12.0 sidecar
                         }
                     }
             }
             catch (Exception ex) { Debug.LogWarning("[DynamicPortraits] Click areas, mod files: " + ex.Message); }
             int lower = 0;
             foreach (ClickRecord r in clickRecords) if (r.HasLower) lower++;
-            Debug.Log("[DynamicPortraits] Click areas: " + lower + " NPC record(s) with a Lower square.");
+            Debug.Log("[DynamicPortraits] Click areas: " + lower + " NPC record(s) with a Lower square." + (NpcSidecar.Files > 0 ? " Sidecar files: " + NpcSidecar.Files + " (" + NpcSidecar.Records + " record(s))." : ""));
         }
 
         static void ParseClickJson(string text)
@@ -903,12 +1017,13 @@ void Update()
                 // --- PORTRAIT LOGIC ---
                 // 1. Try Specific Reaction
                 var loadWatch = System.Diagnostics.Stopwatch.StartNew();
-                overridePortraitFrames = ScanForFrames(ConstructName(cif, currentRecordId, modeTag, currentMood, "", resultTag), SliceBudgetMs);
+                string lowCur = isLowerMode ? LowMood(currentMood) : currentMood, lowTarget = isLowerMode ? LowMood(targetMood) : targetMood;   // v1.11.0
+                overridePortraitFrames = ScanForFrames(ConstructName(cif, currentRecordId, modeTag, lowCur, "", resultTag), SliceBudgetMs);
 
                 // 2. Fallback to Target State
                 if (overridePortraitFrames.Count == 0)
                 {
-                    overridePortraitFrames = ScanForFrames(ConstructName(cif, currentRecordId, modeTag, targetMood, "", ""), SliceBudgetMs);
+                    overridePortraitFrames = ScanForFrames(ConstructName(cif, currentRecordId, modeTag, lowTarget, "", ""), SliceBudgetMs);
                 }
                 Debug.Log(string.Format("[DynamicPortraits] Reaction {0}: {1} frame(s) ready in {2:0.0} ms{3}.", resultTag.TrimStart('_'),
                     overridePortraitFrames.Count, loadWatch.Elapsed.TotalMilliseconds, slicing ? ", rest loading over the next frames" : ""));
@@ -922,7 +1037,7 @@ void Update()
 
                 // --- OVERLAY LOGIC ---
                 // [Keep your existing Overlay Logic here...]
-                overrideOverlayFrames = ScanForFrames(ConstructName(cif, currentRecordId, modeTag, currentMood, Tag_Ovl, resultTag));
+                overrideOverlayFrames = ScanForFrames(ConstructName(cif, currentRecordId, modeTag, lowCur, Tag_Ovl, resultTag));
                 if (overrideOverlayFrames.Count == 0)
                 {
                     string genericName = (resultTag == Tag_Win) ? GenericWin : GenericLos;
@@ -935,7 +1050,7 @@ void Update()
                 // 1. Specific Reaction (Low Angle) - e.g. "_Low_Hap_Win"
                 if (isLowerMode)
                 {
-                    string specificLow = ConstructName(cif, currentRecordId, Tag_Low, currentMood, "", resultTag);
+                    string specificLow = ConstructName(cif, currentRecordId, Tag_Low, lowCur, "", resultTag);
                     audioPlayed = AttemptPlayAudio(specificLow, true);
                 }
 
@@ -950,7 +1065,7 @@ void Update()
                 // If no specific "Win" sound exists, play the standard "Happy" sound.
                 if (!audioPlayed && isLowerMode)
                 {
-                    string targetLow = ConstructName(cif, currentRecordId, Tag_Low, targetMood, "", "");
+                    string targetLow = ConstructName(cif, currentRecordId, Tag_Low, lowTarget, "", "");
                     audioPlayed = AttemptPlayAudio(targetLow, true);
                 }
 
@@ -1015,6 +1130,7 @@ void InitializeWindowContent()
             
             string usedCif = DetermineCif(currentRecordId);
             string mood = GetMoodTag();
+            string lowMood = LowMood(mood);   // v1.11.0: the Low files follow the pose
             
             // 1. Audio Priority List
             // We search for Greeting-specific sounds first, then fall back to Standard sounds.
@@ -1024,7 +1140,7 @@ void InitializeWindowContent()
             if (isLowerMode)
             {
                 // 1. Low + Mood + Grt (e.g. "_Low_Hap_Grt")
-                candidates.Add(ConstructName(usedCif, currentRecordId, Tag_Low, mood, "", Tag_Grt));
+                candidates.Add(ConstructName(usedCif, currentRecordId, Tag_Low, lowMood, "", Tag_Grt));
                 // 2. Low + Grt (e.g. "_Low_Grt")
                 candidates.Add(ConstructName(usedCif, currentRecordId, Tag_Low, "", "", Tag_Grt));
             }
@@ -1036,7 +1152,7 @@ void InitializeWindowContent()
             // --- B. STANDARD SOUNDS (Fallback) ---
             if (isLowerMode)
             {
-                candidates.Add(ConstructName(usedCif, currentRecordId, Tag_Low, mood, "", ""));
+                candidates.Add(ConstructName(usedCif, currentRecordId, Tag_Low, lowMood, "", ""));
                 candidates.Add(ConstructName(usedCif, currentRecordId, Tag_Low, "", "", ""));
             }
             candidates.Add(ConstructName(usedCif, currentRecordId, "", mood, "", ""));
@@ -1059,7 +1175,7 @@ void InitializeWindowContent()
             string finalVisualName = "";
 
             // A. Try the "Ideal" specific visual first (Runs even if NO audio found)
-            string idealVisualName = ConstructName(usedCif, currentRecordId, isLowerMode ? Tag_Low : "", mood, "", Tag_Grt);
+            string idealVisualName = ConstructName(usedCif, currentRecordId, isLowerMode ? Tag_Low : "", isLowerMode ? lowMood : mood, "", Tag_Grt);
             greetingFrames = ScanForFrames(idealVisualName, SliceBudgetMs);   // v1.7.2 (audit): no unbudgeted load at talk open
             
             if (greetingFrames.Count > 0)
@@ -1071,7 +1187,8 @@ void InitializeWindowContent()
             {
                 bool contextMismatch = false;
                 if (isLowerMode && !playedName.Contains(Tag_Low)) contextMismatch = true;
-                if (!string.IsNullOrEmpty(mood) && !playedName.Contains(mood)) contextMismatch = true;
+                string wantMood = isLowerMode && playedName.Contains(Tag_Low) ? lowMood : mood;   // v1.11.0
+                if (!string.IsNullOrEmpty(wantMood) && !playedName.Contains(wantMood)) contextMismatch = true;
 
                 if (!contextMismatch)
                 {
@@ -1180,7 +1297,7 @@ var strategies = new List<string>();
             if (isLowerMode)
             {
                 // 1. Try Low variations first
-                strategies.Add(Tag_Low + moodTag); 
+                strategies.Add(Tag_Low + LowMood(moodTag));   // v1.11.0: the pose while one is set
                 strategies.Add(Tag_Low);
                 
                 // 2. Fallback: If Low doesn't exist, try Standard (Upper) variations
@@ -1343,6 +1460,11 @@ var strategies = new List<string>();
 
         Texture2D GetFrame(string texName)
         {
+            // 1.12.0 (censor Mixed look, step 1 proof): during a talk with an NPC who shows its censored version, that
+            // NPC's portrait frames go by their censored names ("..._Cen-N", or missing). The cache keys differ, so the
+            // same replacer's uncensored neighbour keeps the normal frames. Unchanged without Weeberfall's censor 1.1.0.
+            texName = CensorBridge.TalkName(texName);
+            if (texName == null) return null;
             if (inFlight.Contains(texName)) return null;   // not cached as a miss: the preload will store it
             Texture2D t;
             if (frameCache.TryGetValue(texName, out t))
@@ -1401,6 +1523,7 @@ var strategies = new List<string>();
             frameNames.Clear();
             frameMiss.Clear();
             cifByRecord.Clear();
+            loopConfigs.Clear();   // 1.11.1
             Debug.Log("[DynamicPortraits] Weeberfall look switched (" + (CensorBridge.On ? "censored" : "uncensored") + "): portrait frames will load again.");
             SchedulePreload("look switched");
         }
@@ -1414,6 +1537,7 @@ var strategies = new List<string>();
             ownedCache.Clear();
             frameCache.Clear();
             frameNames.Clear();
+            loopConfigs.Clear();   // 1.11.1
         }
 
         float preloadAt = -1f;
@@ -1478,17 +1602,22 @@ var strategies = new List<string>();
 
             Vector3 me = GameManager.Instance.PlayerObject != null ? GameManager.Instance.PlayerObject.transform.position : Vector3.zero;
             var list = new List<KeyValuePair<float, int>>();
-            var seen = new HashSet<int>();
+            var seen = new HashSet<long>();
             foreach (StaticNPC npc in FindObjectsOfType<StaticNPC>())
             {
                 if (npc == null) continue;
                 float d = (npc.transform.position - me).sqrMagnitude;
                 if (d > PreloadRadius * PreloadRadius) continue;
                 int portrait = PortraitFor(npc);
-                if (portrait < 0 || !seen.Add(portrait)) continue;
-                list.Add(new KeyValuePair<float, int>(d, portrait));
+                if (portrait < 0) continue;
+                // 1.13.0 (user "please also fix this", 2026-12-23): an NPC that shows its censored version in the Mixed look
+                // preloads its censored frames, under the names GetFrame asks for during the talk (the same portrait
+                // can be preloaded twice: once censored, once not).
+                bool cen = CensorBridge.MixedCensoredNpc(npc.gameObject);
+                if (!seen.Add(portrait * 2L + (cen ? 1 : 0))) continue;
+                list.Add(new KeyValuePair<float, int>(cen ? -d - 1f : d, portrait));   // a negative key marks the censored entry
             }
-            list.Sort((a, b) => a.Key.CompareTo(b.Key));
+            list.Sort((a, b) => Mathf.Abs(a.Key).CompareTo(Mathf.Abs(b.Key)));
             if (list.Count > PreloadMaxNpcs) list.RemoveRange(PreloadMaxNpcs, list.Count - PreloadMaxNpcs);
 
             // v1.5.1: two passes, so every nearby NPC's first conversation is covered before any mood art:
@@ -1537,6 +1666,11 @@ var strategies = new List<string>();
                         for (int f = 0; f < MaxFramesPerPortrait; f++)
                         {
                             string name = cif + "_" + entry.Value + suffix + "-" + f;
+                            if (entry.Key < 0f)
+                            {
+                                name = CensorBridge.MixedCensoredName(name);   // 1.13.0: the censored version's name
+                                if (name == null) break;   // missing for the censored version (ends the chain, as in the talk)
+                            }
                             if (InCache(name)) { if (frameMiss.Contains(name)) break; continue; }
                             Mod owner;
                             string phys;
@@ -1692,6 +1826,9 @@ var strategies = new List<string>();
             return tex;
         }
 
+        static FieldInfo reactionField;
+        static bool reactionFieldLooked;
+
         string GetReputationMoodTag()
         {
             int effectiveReaction = 0;
@@ -1700,7 +1837,8 @@ var strategies = new List<string>();
             {
                 try 
                 {
-                    FieldInfo field = typeof(TalkManager).GetField("reactionToPlayer", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                    if (!reactionFieldLooked) { reactionFieldLooked = true; reactionField = typeof(TalkManager).GetField("reactionToPlayer", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public); }   // 1.11.1 perf: looked up once
+                    FieldInfo field = reactionField;
                     if (field != null) effectiveReaction = (int)field.GetValue(TalkManager.Instance);
                 }
                 catch {}
@@ -1757,16 +1895,28 @@ var strategies = new List<string>();
             return null;
         }
 
+        static readonly Dictionary<string, FrameLoopConfig> loopConfigs = new Dictionary<string, FrameLoopConfig>(StringComparer.OrdinalIgnoreCase);
+
         void LoadLoopConfig(string usedCif, int recordId, string moodSuffix, List<Texture2D> allFrames)
         {
             if (string.IsNullOrEmpty(usedCif) || allFrames == null) return;
             string configName = usedCif + "_" + recordId + moodSuffix + "-0.json"; 
-            string configPath = Path.Combine(Application.streamingAssetsPath, "Textures/CifRci", configName);
-            if (File.Exists(configPath))
+            // 1.11.1 perf: a portrait's loop config is looked for on disk once per place (kept with the frame cache, which
+            // also remembers missing frames), not on every portrait load / mood change.
+            FrameLoopConfig parsed;
+            if (!loopConfigs.TryGetValue(configName, out parsed))
+            {
+                parsed = null;
+                string configPath = Path.Combine(Application.streamingAssetsPath, "Textures/CifRci", configName);
+                if (File.Exists(configPath))
+                {
+                    try { parsed = JsonUtility.FromJson<FrameLoopConfig>(File.ReadAllText(configPath)); } catch { parsed = null; }
+                }
+                loopConfigs[configName] = parsed;
+            }
+            if (parsed != null)
             {
                 try {
-                    string json = File.ReadAllText(configPath);
-                    var parsed = JsonUtility.FromJson<FrameLoopConfig>(json);
                     if (parsed != null && parsed.loopFrames != null && parsed.loopFrames.Length > 0) {
                         var newLoop = new List<Texture2D>();
                         foreach (int index in parsed.loopFrames)
@@ -2642,6 +2792,16 @@ var strategies = new List<string>();
         static Func<string, string> resolve;
         static PropertyInfo onProp, genProp;
         static float nextSearch;
+        // 1.11.1 perf: assemblies already searched without the type are not searched again (a loaded assembly never gains a
+        // type), so the 5 s re-check no longer walks every mod assembly when Weeberfall's censor is not installed; and On /
+        // Generation are read through delegates (no reflection call + boxing every frame).
+        static readonly System.Collections.Generic.HashSet<System.Reflection.Assembly> noCensor = new System.Collections.Generic.HashSet<System.Reflection.Assembly>();
+        static Func<bool> onGet;
+        static Func<int> genGet;
+        static Func<string, string> talkName;   // 1.12.0: censor 1.1.0 Mixed look (optional)
+        static Func<int> talkPortraitGet;
+        static Func<string, string> censoredName;   // 1.13.0: censor 1.2.0 (preload of censored portraits, optional)
+        static Func<GameObject, bool> censoredNow;
 
         static bool Find()
         {
@@ -2653,15 +2813,40 @@ var strategies = new List<string>();
             {
                 foreach (System.Reflection.Assembly a in AppDomain.CurrentDomain.GetAssemblies())
                 {
+                    if (noCensor.Contains(a)) continue;
                     Type t = null;
                     try { t = a.GetType("WeeberfallCensor.Censor", false); } catch { }
-                    if (t == null) continue;
+                    if (t == null) { noCensor.Add(a); continue; }
                     MethodInfo m = t.GetMethod("Resolve", BindingFlags.Static | BindingFlags.Public, null, new[] { typeof(string) }, null);
                     onProp = t.GetProperty("On", BindingFlags.Static | BindingFlags.Public);
                     genProp = t.GetProperty("Generation", BindingFlags.Static | BindingFlags.Public);
                     if (m == null || onProp == null || genProp == null) { Debug.LogWarning("[DynamicPortraits] Weeberfall censor script found, but not its Resolve/On/Generation; censored portraits off."); return false; }
                     resolve = (Func<string, string>)Delegate.CreateDelegate(typeof(Func<string, string>), m);
-                    Debug.Log("[DynamicPortraits] Weeberfall censor script found: portraits follow its Censored setting.");
+                    try { onGet = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), onProp.GetGetMethod()); } catch { onGet = null; }
+                    try { genGet = (Func<int>)Delegate.CreateDelegate(typeof(Func<int>), genProp.GetGetMethod()); } catch { genGet = null; }
+                    try
+                    {
+                        MethodInfo tn = t.GetMethod("TalkName", BindingFlags.Static | BindingFlags.Public, null, new[] { typeof(string) }, null);
+                        PropertyInfo tp = t.GetProperty("TalkCensoredPortrait", BindingFlags.Static | BindingFlags.Public);
+                        if (tn != null && tp != null)
+                        {
+                            talkName = (Func<string, string>)Delegate.CreateDelegate(typeof(Func<string, string>), tn);
+                            talkPortraitGet = (Func<int>)Delegate.CreateDelegate(typeof(Func<int>), tp.GetGetMethod());
+                        }
+                    }
+                    catch { talkName = null; talkPortraitGet = null; }
+                    try
+                    {
+                        MethodInfo cn = t.GetMethod("CensoredName", BindingFlags.Static | BindingFlags.Public, null, new[] { typeof(string) }, null);
+                        MethodInfo cw = t.GetMethod("CensoredNow", BindingFlags.Static | BindingFlags.Public, null, new[] { typeof(GameObject) }, null);
+                        if (cn != null && cw != null)
+                        {
+                            censoredName = (Func<string, string>)Delegate.CreateDelegate(typeof(Func<string, string>), cn);
+                            censoredNow = (Func<GameObject, bool>)Delegate.CreateDelegate(typeof(Func<GameObject, bool>), cw);
+                        }
+                    }
+                    catch { censoredName = null; censoredNow = null; }
+                    Debug.Log("[DynamicPortraits] Weeberfall censor script found: portraits follow its Censored setting" + (talkName != null ? " and its Mixed look (per NPC)" : "") + (censoredName != null ? ", censored portraits preloaded." : "."));
                     return true;
                 }
             }
@@ -2669,8 +2854,8 @@ var strategies = new List<string>();
             return false;
         }
 
-        public static bool On { get { try { return Find() && (bool)onProp.GetValue(null, null); } catch { return false; } } }
-        public static int Generation { get { try { return Find() ? (int)genProp.GetValue(null, null) : 0; } catch { return 0; } } }
+        public static bool On { get { try { return Find() && (onGet != null ? onGet() : (bool)onProp.GetValue(null, null)); } catch { return false; } } }
+        public static int Generation { get { try { return Find() ? (genGet != null ? genGet() : (int)genProp.GetValue(null, null)) : 0; } catch { return 0; } } }
 
         // The file to load for a frame name; the same name when not censored, null = counts as missing.
         public static string Physical(string name)
@@ -2679,10 +2864,52 @@ var strategies = new List<string>();
             try { return resolve(name); } catch { return name; }
         }
 
-        // True while censored when this portrait has a censored set (any cif).
+        // 1.12.0: the talk partner's portrait record when they show their censored version in the Mixed look, else -1.
+        public static int TalkPortrait { get { try { return Find() && talkPortraitGet != null ? talkPortraitGet() : -1; } catch { return -1; } } }
+
+        // 1.12.0: the name to cache and load for a frame during the current talk (Mixed look); the same name otherwise.
+        public static string TalkName(string name)
+        {
+            if (On || talkName == null) return name;   // (On runs Find first) Censored look: Physical does it, as before
+            try { return talkName(name); } catch { return name; }
+        }
+
+        // 1.13.0 (censor 1.2.0): in the Mixed look, true when this NPC shows its censored version (decided now if the
+        // censor's scan has not reached it). False in the Censored look (Physical already covers it) or without censor 1.2.0.
+        public static bool MixedCensoredNpc(GameObject npc)
+        {
+            if (On || censoredNow == null || npc == null) return false;
+            try { return censoredNow(npc); } catch { return false; }
+        }
+
+        // 1.13.0: the cache key / file of a frame for an NPC that shows its censored version in the Mixed look (the same
+        // name GetFrame gets from TalkName during the talk with it); null = missing.
+        public static string MixedCensoredName(string name)
+        {
+            if (censoredName == null) return name;
+            try { return censoredName(name); } catch { return name; }
+        }
+
+        // 1.13.0: the talk partner's censored version may show a REGULAR Lower mood (sidecar CenLowerFrom): its Lower name
+        // comes back unchanged instead of "_Cen" or missing.
+        public static bool LowerBorrowable(int portrait)
+        {
+            if (On || talkName == null || portrait < 0 || TalkPortrait != portrait) return false;
+            foreach (string cif in new[] { "TFAC00I0.RCI", "FACES.CIF" })
+                foreach (string mood in new[] { "", "_Hap", "_Ang" })
+                {
+                    string n = cif + "_" + portrait + "_Low" + mood + "-0";
+                    if (TalkName(n) == n) return true;
+                }
+            return false;
+        }
+
+        // True while censored when this portrait has a censored set (any cif); in the Mixed look, for the talk partner's
+        // censored portrait (1.12.0).
         public static bool IsCensoredPortrait(int portrait)
         {
-            if (portrait < 0 || !On) return false;
+            if (portrait < 0) return false;
+            if (!On) return TalkPortrait == portrait;
             foreach (string cif in new[] { "TFAC00I0.RCI", "FACES.CIF", "CHLD00I0.RCI" })
             {
                 string n = cif + "_" + portrait + "-0";
@@ -2690,6 +2917,148 @@ var strategies = new List<string>();
                 if (r != null && r != n) return true;
             }
             return false;
+        }
+    }
+
+    // NPC SIDECAR FILES (censor step 2, user go 2026-12-23 03:04; format doc research/npc-sidecar-format.md).
+    // Everything that is not NPC Flat Replacer's own data (portrait spots, tags, mouth places, NPC tags, censor keys,
+    // look, Lower borrow) lives in StreamingAssets/ConversationMode/<same file name as the NPCFR json>, so the NPCFR
+    // JSONs stay plain NPCFR. A reader calls Merge(npcfrFileName, npcfrText) and parses the result as before: each
+    // record gets the sidecar keys merged in. Order per key: the sidecar record (matched by replacer identity:
+    // ReplaceTextureArchive + ReplaceTextureRecord + FlatPortrait, + FlatTextureName for custom-name records), then the
+    // old key in the NPCFR record itself, then the sidecar's file "Default" block. A sidecar value of null removes the key.
+    // No sidecar file = the text comes back unchanged (exactly today's behaviour).
+    internal static class NpcSidecar
+    {
+        public const string Folder = "ConversationMode";
+        const string SidecarLogTag = "[DynamicPortraits] ";
+        public static readonly string[] Keys = {
+            "PortraitFocus", "PortraitFocusCen", "PortraitTags", "PortraitTagsCen", "MouthOverlay", "MouthOverlayCen",
+            "NpcTags", "CensoredHide", "Look", "LookCen", "CenLowerFrom", "BodyMask", "BodyMaskCen", "Outfit", "OutfitCen" };
+        // Keys this reader does not need (set once by the reader's own code before the first Merge, e.g. DP / censor / game
+        // link: { "BodyMask", "BodyMaskCen" }), so big values it never reads are not copied into the NPCFR text. Null = all.
+        public static string[] Skip;
+
+        sealed class Side
+        {
+            public long Stamp;
+            public Dictionary<string, fsData> Default;
+            public readonly Dictionary<string, Dictionary<string, fsData>> ByIdentity = new Dictionary<string, Dictionary<string, fsData>>(StringComparer.Ordinal);
+        }
+        static readonly Dictionary<string, Side> sides = new Dictionary<string, Side>(StringComparer.OrdinalIgnoreCase);
+        public static int Files, Records, Merged;
+
+        public static string PathOf(string npcfrFileName)
+        {
+            return System.IO.Path.Combine(System.IO.Path.Combine(Application.streamingAssetsPath, Folder), System.IO.Path.GetFileName(npcfrFileName));
+        }
+
+        static int Int(Dictionary<string, fsData> d, string key, int fallback)
+        {
+            fsData v;
+            if (d == null || !d.TryGetValue(key, out v) || v == null) return fallback;
+            if (v.IsInt64) return (int)v.AsInt64;
+            if (v.IsDouble) return (int)v.AsDouble;
+            if (v.IsString) { int i; if (int.TryParse(v.AsString, out i)) return i; }
+            return fallback;
+        }
+
+        /// <summary>Replacer identity of a record (NPCFR record or sidecar record).</summary>
+        public static string Identity(Dictionary<string, fsData> d)
+        {
+            string id = Int(d, "ReplaceTextureArchive", -1) + "|" + Int(d, "ReplaceTextureRecord", -1) + "|" + Int(d, "FlatPortrait", -1);
+            fsData n;
+            if (d != null && d.TryGetValue("FlatTextureName", out n) && n != null && n.IsString)
+            {
+                string s = n.AsString.Trim();
+                if (s.Length > 0 && s != "-1") id += "|" + s;
+            }
+            return id;
+        }
+
+        static Side Load(string npcfrFileName)
+        {
+            string path = PathOf(npcfrFileName);
+            long stamp;
+            try { if (!System.IO.File.Exists(path)) { sides.Remove(npcfrFileName); return null; } stamp = System.IO.File.GetLastWriteTimeUtc(path).Ticks; }
+            catch { return null; }
+            Side s;
+            if (sides.TryGetValue(npcfrFileName, out s) && s.Stamp == stamp) return s;
+            s = new Side { Stamp = stamp };
+            try
+            {
+                string text = System.IO.File.ReadAllText(path);
+                if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
+                fsData data;
+                if (fsJsonParser.Parse(text, out data).Failed || data == null || !data.IsDictionary)
+                {
+                    Debug.LogWarning(SidecarLogTag + "Sidecar " + System.IO.Path.GetFileName(path) + " is not a JSON object; ignored.");
+                    s.Default = null;
+                }
+                else
+                {
+                    var root = data.AsDictionary;
+                    fsData def, recs;
+                    if (root.TryGetValue("Default", out def) && def != null && def.IsDictionary) s.Default = def.AsDictionary;
+                    if (root.TryGetValue("Records", out recs) && recs != null && recs.IsList)
+                        foreach (fsData r in recs.AsList)
+                            if (r != null && r.IsDictionary) s.ByIdentity[Identity(r.AsDictionary)] = r.AsDictionary;
+                    Files++;
+                    Records += s.ByIdentity.Count;
+                }
+            }
+            catch (Exception e) { Debug.LogWarning(SidecarLogTag + "Sidecar " + System.IO.Path.GetFileName(path) + " not read: " + e.Message); }
+            sides[npcfrFileName] = s;
+            return s;
+        }
+
+        /// <summary>The NPCFR JSON text with this file's sidecar merged into every record; the same text when there is
+        /// no sidecar or the text is not an NPCFR list.</summary>
+        public static string Merge(string npcfrFileName, string text)
+        {
+            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(npcfrFileName)) return text;
+            Side s = Load(npcfrFileName);
+            if (s == null || (s.Default == null && s.ByIdentity.Count == 0)) return text;
+            try
+            {
+                string t = text[0] == '\uFEFF' ? text.Substring(1) : text;
+                fsData data;
+                if (fsJsonParser.Parse(t, out data).Failed || data == null || !data.IsList) return text;
+                foreach (fsData item in data.AsList)
+                {
+                    if (item == null || !item.IsDictionary) continue;
+                    var d = item.AsDictionary;
+                    Dictionary<string, fsData> rec;
+                    s.ByIdentity.TryGetValue(Identity(d), out rec);
+                    foreach (string key in Keys)
+                    {
+                        if (Skip != null && Array.IndexOf(Skip, key) >= 0) continue;
+                        fsData v;
+                        if (rec != null && rec.TryGetValue(key, out v))
+                        {
+                            if (v == null || v.IsNull) d.Remove(key); else d[key] = v;
+                            Merged++;
+                        }
+                        else if (d.ContainsKey(key)) { }   // the old key in the NPCFR record
+                        else if (s.Default != null && s.Default.TryGetValue(key, out v) && v != null && !v.IsNull) d[key] = v;
+                    }
+                }
+                return fsJsonPrinter.CompressedJson(data);
+            }
+            catch (Exception e) { Debug.LogWarning(SidecarLogTag + "Sidecar merge for " + npcfrFileName + " failed: " + e.Message); return text; }
+        }
+
+        /// <summary>Self-test on made-up text (no files needed).</summary>
+        public static string TestRun()
+        {
+            var fails = new List<string>();
+            fsData a, b;
+            fsJsonParser.Parse("{\"ReplaceTextureArchive\":182,\"ReplaceTextureRecord\":3,\"FlatPortrait\":6918203,\"FlatTextureName\":\"-1\"}", out a);
+            fsJsonParser.Parse("{\"ReplaceTextureArchive\":182,\"ReplaceTextureRecord\":3,\"FlatPortrait\":6918203}", out b);
+            if (Identity(a.AsDictionary) != Identity(b.AsDictionary)) fails.Add("identity: FlatTextureName -1 must not count");
+            if (Identity(a.AsDictionary) != "182|3|6918203") fails.Add("identity " + Identity(a.AsDictionary));
+            if (Merge("no-such-file-" + Guid.NewGuid().ToString("N") + ".json", "[{\"FlatPortrait\":1}]") != "[{\"FlatPortrait\":1}]") fails.Add("no sidecar must keep the text");
+            return fails.Count == 0 ? "ok" : "FAIL " + string.Join("; ", fails.ToArray());
         }
     }
 }
